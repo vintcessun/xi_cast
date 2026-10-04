@@ -18,8 +18,6 @@
 
 use heapless::String;
 
-use crate::http::header;
-
 /// SSDP 组播地址。
 pub const MULTICAST_ADDR: [u8; 4] = [239, 255, 255, 250];
 pub const PORT: u16 = 1900;
@@ -54,6 +52,22 @@ pub struct Endpoint {
     /// 用它去重：同一台电视既会因为回应了多种 ST 而重复出现，
     /// 也会因为有线 / 无线两个 IP 而以不同 location 出现。
     pub usn: String<USN_LEN>,
+}
+
+/// 取 SSDP 报文里某个头的值（大小写不敏感）。
+///
+/// 为什么 SSDP 不用 `httparse`：SSDP 是一个个 UDP 数据报，整条消息一次就到齐，
+/// 没有 TCP 那种「头被切成几段」的问题，httparse 的价值在这里用不上。反倒是
+/// 它的严格会坏事 —— 有些设备的 SSDP 应答**省掉了结尾的空行**，httparse 会把
+/// 这种判成「还没收完」，这台设备就被扔掉了。这里逐行找冒号，宽容地取值。
+fn header<'a>(head: &'a str, name: &str) -> Option<&'a str> {
+    head.lines().find_map(|line| {
+        let (key, value) = line.split_once(':')?;
+        key.trim()
+            .eq_ignore_ascii_case(name)
+            .then(|| value.trim())
+            .filter(|v| !v.is_empty())
+    })
 }
 
 /// 拼一条 M-SEARCH 报文。

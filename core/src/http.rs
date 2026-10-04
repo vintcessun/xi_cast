@@ -160,55 +160,58 @@ pub struct ResponseHead {
     pub header_len: usize,
 }
 
+/// 响应头最多认多少个。
+///
+/// 实测分享页的 CDN 回了 22 个头，而 CDN 只会越加越多。`httparse` 碰到超出
+/// 容量的头**不是忽略多余的，而是整个请求失败**（`TooManyHeaders`），
+/// 所以要留足余量。48 个的代价是栈上 48 × 16 = 768 字节。
+const 最多几个头: usize = 48;
+
+/// 对第三方服务器宽容一点的解析配置。
+///
+/// 这几个开关就是 hyper 用来对付现实里不规范服务器的那一套。电视里的
+/// HTTP 服务器五花八门，头名后面多个空格、状态行多个空格都有人这么写。
+/// 严格解析会把整个应答拒掉，结果就是「找不到电视」—— 而以前手写的宽容
+/// 解析器是能接受的，不能因为换成库就退步。
+fn 宽容的配置() -> httparse::ParserConfig {
+    let mut cfg = httparse::ParserConfig::default();
+    cfg.allow_spaces_after_header_name_in_responses(true)
+        .allow_multiple_spaces_in_response_status_delimiters(true)
+        .allow_obsolete_multiline_headers_in_responses(true)
+        .ignore_invalid_headers_in_responses(true);
+    cfg
+}
+
 /// 解析响应头。头还没收全时返回 [`Error::Incomplete`]，接着收就行。
+///
+/// 解析本身交给 `httparse`。它借用着 `buf`，所以这里当场把要用的几个值抄出来，
+/// 返回的是不借用任何东西的 [`ResponseHead`] —— 调用方拿着它去 `.await` 也没事。
 pub fn parse_head(buf: &[u8]) -> Result<ResponseHead, Error> {
-    let end = find(buf, b"\r\n\r\n").ok_or(Error::Incomplete)?;
-    let head = core::str::from_utf8(&buf[..end]).map_err(|_| Error::Malformed)?;
-    let mut lines = head.split("\r\n");
-
-    let status_line = lines.next().ok_or(Error::Malformed)?;
-    if status_line.len() < 12 || !status_line.as_bytes()[..7].eq_ignore_ascii_case(b"HTTP/1.") {
-        return Err(Error::Malformed);
-    }
-    let status: u16 = status_line
-        .split_whitespace()
-        .nth(1)
-        .ok_or(Error::Malformed)?
-        .parse()
-        .map_err(|_| Error::Malformed)?;
-
-    let mut out = ResponseHead {
-        status,
-        header_len: end + 4,
-        ..Default::default()
+    let mut headers = [httparse::EMPTY_HEADER; 最多几个头];
+    let mut resp = httparse::Response::new(&mut headers);
+    let header_len = match 宽容的配置().parse_response(&mut resp, buf) {
+        Ok(httparse::Status::Complete(n)) => n,
+        Ok(httparse::Status::Partial) => return Err(Error::Incomplete),
+        Err(_) => return Err(Error::Malformed),
     };
 
-    for line in lines {
-        let Some((name, value)) = line.split_once(':') else {
+    let mut out = ResponseHead {
+        status: resp.code.ok_or(Error::Malformed)?,
+        header_len,
+        ..Default::default()
+    };
+    for h in resp.headers.iter() {
+        let Ok(value) = core::str::from_utf8(h.value) else {
             continue;
         };
-        let value = value.trim();
-        if name.trim().eq_ignore_ascii_case("content-length") {
-            out.content_length = value.parse().ok();
-        } else if name.trim().eq_ignore_ascii_case("transfer-encoding")
-            && contains_ci(value, "chunked")
+        if h.name.eq_ignore_ascii_case("content-length") {
+            out.content_length = value.trim().parse().ok();
+        } else if h.name.eq_ignore_ascii_case("transfer-encoding") && contains_ci(value, "chunked")
         {
             out.chunked = true;
         }
     }
-
     Ok(out)
-}
-
-/// 取响应头里某个头的值（大小写不敏感）。SSDP 那边也用得上。
-pub fn header<'a>(head: &'a str, name: &str) -> Option<&'a str> {
-    head.lines().find_map(|line| {
-        let (key, value) = line.split_once(':')?;
-        key.trim()
-            .eq_ignore_ascii_case(name)
-            .then(|| value.trim())
-            .filter(|v| !v.is_empty())
-    })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -286,11 +289,18 @@ impl BodyDecoder {
             match self.state {
                 ChunkState::Done => break,
                 ChunkState::Size => {
-                    // 一个字节一个字节地攒长度行，直到看见 \n
+                    // 长度行可能被 TCP 切成两半，所以一个字节一个字节地攒，
+                    // 攒到换行（连同 CRLF 一起）再整行交给 httparse
                     let byte = input[pos];
                     pos += 1;
+                    self.line.push(byte).map_err(|_| Error::Malformed)?;
                     if byte == b'\n' {
-                        let size = parse_chunk_size(&self.line)?;
+                        let size = match httparse::parse_chunk_size(&self.line) {
+                            Ok(httparse::Status::Complete((_, size))) => {
+                                usize::try_from(size).map_err(|_| Error::Malformed)?
+                            }
+                            _ => return Err(Error::Malformed),
+                        };
                         self.line.clear();
                         self.state = if size == 0 {
                             // 收尾块。trailer 我们不关心，直接算结束
@@ -298,8 +308,6 @@ impl BodyDecoder {
                         } else {
                             ChunkState::Data(size)
                         };
-                    } else if byte != b'\r' {
-                        self.line.push(byte).map_err(|_| Error::Malformed)?;
                     }
                 }
                 ChunkState::Data(need) => {
@@ -323,21 +331,6 @@ impl BodyDecoder {
         }
         Ok(pos)
     }
-}
-
-fn parse_chunk_size(line: &[u8]) -> Result<usize, Error> {
-    // 长度行可能带扩展参数：`1f4a;foo=bar`
-    let line = match line.iter().position(|&b| b == b';') {
-        Some(i) => &line[..i],
-        None => line,
-    };
-    let line = core::str::from_utf8(line)
-        .map_err(|_| Error::Malformed)?
-        .trim();
-    if line.is_empty() {
-        return Err(Error::Malformed);
-    }
-    usize::from_str_radix(line, 16).map_err(|_| Error::Malformed)
 }
 
 /// 大小写不敏感的「包含」。no_std 下没有 `to_ascii_lowercase`（那要分配内存），
@@ -539,5 +532,75 @@ mod tests {
         assert_eq!(head.status, 200);
         assert_eq!(head.content_length, Some(43872));
         assert!(!head.chunked);
+    }
+}
+
+#[cfg(test)]
+mod 对不规范的服务器要宽容 {
+    //! 这几条守的是 [`宽容的配置`]：换成 httparse 之后，不能比以前手写的解析器
+    //! 更挑剔。电视里的 HTTP 服务器是第三方的，下面这些写法现实里都有人用。
+
+    use super::*;
+
+    #[test]
+    fn 头名后面多个空格也认() {
+        let r = parse_head(b"HTTP/1.1 200 OK\r\nContent-Length : 5\r\n\r\n").unwrap();
+        assert_eq!(r.status, 200);
+        assert_eq!(
+            r.content_length,
+            Some(5),
+            "`Content-Length :` 这种写法有设备在用"
+        );
+    }
+
+    #[test]
+    fn 状态行里多个空格也认() {
+        let r = parse_head(b"HTTP/1.1  200  OK\r\nContent-Length: 0\r\n\r\n").unwrap();
+        assert_eq!(r.status, 200);
+    }
+
+    #[test]
+    fn 混进一行不合法的头不会让整个应答作废() {
+        let r =
+            parse_head(b"HTTP/1.1 200 OK\r\nX-Bad Header: 1\r\nTransfer-Encoding: Chunked\r\n\r\n")
+                .unwrap();
+        assert!(
+            r.chunked,
+            "坏的那行跳过就好，后面的 Transfer-Encoding 还得认出来"
+        );
+    }
+
+    #[test]
+    fn 头多一点也装得下() {
+        // 实测 CDN 回了 22 个头；这里给 40 个，确认不会因为 TooManyHeaders 整个失败
+        let mut raw = std::string::String::from("HTTP/1.1 200 OK\r\n");
+        for i in 0..39 {
+            raw.push_str(&std::format!("X-Cdn-{i}: v\r\n"));
+        }
+        raw.push_str("Content-Length: 7\r\n\r\n");
+        let r = parse_head(raw.as_bytes()).unwrap();
+        assert_eq!(r.content_length, Some(7));
+    }
+
+    #[test]
+    fn chunked_的长度行被切开也能接上() {
+        // 长度行 "1a\r\n" 被拆成 "1" 和 "a\r\n" 两次送到
+        let head = ResponseHead {
+            status: 200,
+            chunked: true,
+            ..Default::default()
+        };
+        let mut d = BodyDecoder::new(&head);
+        let mut 收到 = std::vec::Vec::new();
+        let 正文 = [b'x'; 26];
+        let mut 全部 = std::vec::Vec::new();
+        全部.extend_from_slice(b"1a\r\n");
+        全部.extend_from_slice(&正文);
+        全部.extend_from_slice(b"\r\n0\r\n\r\n");
+        for 段 in [&全部[..1], &全部[1..]] {
+            d.feed(段, &mut |p| 收到.extend_from_slice(p)).unwrap();
+        }
+        assert_eq!(收到, 正文);
+        assert!(d.finished());
     }
 }

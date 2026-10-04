@@ -13,6 +13,11 @@ heapless.workspace = true
 embedded-storage  = "0.3.1"
 embedded-io-async = "0.7.0"
 
+# HTTP 响应头和 chunked 分块长度交给 httparse（hyper 用的就是它，7 亿多下载）。
+# 以前是手写的，出过一次分片 bug：WiFi 上响应头被切成 300/512/512 字节时
+# 误判「头太大」。关掉默认特性就是 no_std。
+httparse = { version = "1.10.1", default-features = false }
+
 defmt = { version = "1.0.1", optional = true }
 log   = { version = "0.4", optional = true }
 
