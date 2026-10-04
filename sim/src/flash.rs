@@ -51,6 +51,8 @@ pub struct MockFlash {
     budget: Option<usize>,
     /// 下一次写只写前多少字节然后「断电」，用来制造半截记录
     tear_at: Option<usize>,
+    /// 预算用完那一刻如果正好在写，只写进前多少字节（见 [`Self::power_loss_after_tearing`]）
+    tear_on_power_loss: Option<usize>,
     pub erase_count: usize,
     pub write_count: usize,
     pub written_bytes: usize,
@@ -63,6 +65,7 @@ impl MockFlash {
             data: vec![0xFF; capacity],
             budget: None,
             tear_at: None,
+            tear_on_power_loss: None,
             erase_count: 0,
             write_count: 0,
             written_bytes: 0,
@@ -89,6 +92,7 @@ impl MockFlash {
             data,
             budget: None,
             tear_at: None,
+            tear_on_power_loss: None,
             erase_count: 0,
             write_count: 0,
             written_bytes: 0,
@@ -105,9 +109,22 @@ impl MockFlash {
         self.tear_at = Some(bytes);
     }
 
+    /// 再执行 `ops` 次写/擦之后掉电；如果掉电那一刻正好在**写**，就只写进前
+    /// `bytes` 个字节。
+    ///
+    /// 和 [`Self::power_loss_after`] 的区别：那个是「这一次操作完全没发生」，
+    /// 这个是「写到一半」。真实的掉电两种都有，穷举测试要两种都试。
+    /// 擦除被打断在这个模型里仍是原子的（要么擦完要么没擦）——真实 NOR 有可能
+    /// 留下半擦的扇区，这是模型的一个简化。
+    pub fn power_loss_after_tearing(&mut self, ops: usize, bytes: usize) {
+        self.budget = Some(ops);
+        self.tear_on_power_loss = Some(bytes);
+    }
+
     pub fn power_restored(&mut self) {
         self.budget = None;
         self.tear_at = None;
+        self.tear_on_power_loss = None;
     }
 
     fn spend(&mut self) -> Result<(), Error> {
@@ -180,7 +197,13 @@ impl NorFlash for MockFlash {
         if end > self.data.len() {
             return Err(Error::OutOfBounds);
         }
-        self.spend()?;
+        if let Err(e) = self.spend() {
+            // 掉电那一刻正好在写：按设定只写进前一部分，然后照样报掉电
+            match self.tear_on_power_loss.take() {
+                Some(n) => self.tear_at = Some(n.min(bytes.len().saturating_sub(1))),
+                None => return Err(e),
+            }
+        }
 
         // 掉电撕裂：只写进前一部分
         let (take, tear) = match self.tear_at.take() {
@@ -338,3 +361,48 @@ mod tests {
         assert_eq!(f.erase(0, SECTOR as u32), Err(Error::PowerLoss));
     }
 }
+
+// ------------------------------------------------------------ 异步版本
+//
+// sequential-storage 只认异步的 flash trait。这里直接委托给上面的同步实现。
+//
+// 板子上这一层是 embassy-embedded-hal 的 `BlockingAsync` 适配器；模拟器里自己写
+// 是因为那个适配器包进去之后**拿不回来**，而测试要在「重启」之后检查擦除次数、
+// 给下一次掉电做配置。
+//
+// `MultiwriteNorFlash` 是个标记：同一个字可以再写一次，只要只把 1 变成 0。
+// 上面的 `write` 本来就是按这条物理规则实现的（`新值 = 旧值 & 数据`），
+// 所以标上它是如实的。
+macro_rules! 也实现异步版 {
+    ($t:ty) => {
+        impl embedded_storage_async::nor_flash::ReadNorFlash for $t {
+            const READ_SIZE: usize = <$t as ReadNorFlash>::READ_SIZE;
+
+            async fn read(&mut self, offset: u32, bytes: &mut [u8]) -> Result<(), Self::Error> {
+                ReadNorFlash::read(self, offset, bytes)
+            }
+
+            fn capacity(&self) -> usize {
+                ReadNorFlash::capacity(self)
+            }
+        }
+
+        impl embedded_storage_async::nor_flash::NorFlash for $t {
+            const WRITE_SIZE: usize = <$t as NorFlash>::WRITE_SIZE;
+            const ERASE_SIZE: usize = <$t as NorFlash>::ERASE_SIZE;
+
+            async fn erase(&mut self, from: u32, to: u32) -> Result<(), Self::Error> {
+                NorFlash::erase(self, from, to)
+            }
+
+            async fn write(&mut self, offset: u32, bytes: &[u8]) -> Result<(), Self::Error> {
+                NorFlash::write(self, offset, bytes)
+            }
+        }
+
+        impl embedded_storage_async::nor_flash::MultiwriteNorFlash for $t {}
+    };
+}
+
+也实现异步版!(MockFlash);
+也实现异步版!(FileFlash);

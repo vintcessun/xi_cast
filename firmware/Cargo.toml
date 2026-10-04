@@ -54,6 +54,11 @@ log          = "0.4"
 # flash 读写。0.9 才是配 esp-hal 1.1 的那一版（0.10 要 esp-hal 1.2）
 esp-storage      = { version = "0.9.0", features = ["esp32s3", "critical-section"] }
 embedded-storage = "0.3.1"
+# 同步 flash → 异步（sequential-storage 只认异步）、一块 flash 切成两段。
+# embassy-sync 的版本要和 embassy-embedded-hal 用的那份一致，
+# 否则 Partition 要的 Mutex 和我们给的不是同一个类型
+embassy-embedded-hal = "0.6.0"
+embassy-sync         = "0.8.0"
 
 embassy-net = { version = "0.9.1", features = [
   "dhcpv4",

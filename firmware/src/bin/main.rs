@@ -109,16 +109,16 @@ async fn main(spawner: Spawner) -> ! {
 
     // ---------------------------------------------------------------- ① flash
     //
-    // 放在连 WiFi **之前**：全新的板子第一次开机要擦掉一整个 bank
-    //（256KB = 64 个扇区），那段时间指令 cache 是反复关掉的，
-    // WiFi 收不了包。现在还没连上网，没有连接会因此断掉。
+    // 放在连 WiFi **之前**：万一 flash 坏到要整个擦掉（见 Catalog::open），
+    // 擦 512KB 要好几秒，那段时间指令 cache 是反复关掉的、WiFi 收不了包。
+    // 现在还没连上网，没有连接会因此断掉。
     let flash = mk_static!(FlashStorage<'static>, FlashStorage::new(peripherals.FLASH));
     let table_buf = mk_static!(
         [u8; esp_bootloader_esp_idf::partitions::PARTITION_TABLE_MAX_LEN],
         [0u8; esp_bootloader_esp_idf::partitions::PARTITION_TABLE_MAX_LEN]
     );
-    let region = match storage::open(flash, table_buf) {
-        Ok(region) => region,
+    let (节目区, 状态区) = match storage::open(flash, table_buf) {
+        Ok(两段) => 两段,
         Err(e) => {
             error!(
                 "打不开数据分区（{e:?}）。是不是没按 partitions.csv 烧过？\
@@ -128,18 +128,18 @@ async fn main(spawner: Spawner) -> ! {
         }
     };
 
-    let catalog = match Catalog::open(region) {
+    let mut catalog = match Catalog::open(节目区, 状态区).await {
         Ok(catalog) => catalog,
         Err(e) => {
             error!("flash 目录打不开: {}", e.as_str());
             halt().await
         }
     };
+    let 剩余 = catalog.节目区剩余().await.unwrap_or(0);
     info!(
-        "flash 目录就绪：{} 条节目，{} 字节空闲，第 {} 代",
+        "flash 目录就绪：{} 条节目，节目区还剩 {剩余} 字节，补齐了吗 {}",
         catalog.summary().items,
-        catalog.free(),
-        catalog.generation()
+        catalog.summary().backfilled
     );
 
     // ---------------------------------------------------------------- ② WiFi

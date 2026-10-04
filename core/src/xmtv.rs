@@ -51,7 +51,9 @@ pub const VIDEO_URL_LEN: usize = 128;
 pub const SLUG_LEN: usize = 16;
 
 /// 单条节目。字段是精挑过的 —— 每多一个字节，flash 里就多 2291 个字节。
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// 存进 flash 时用 postcard 编码：没有字段名、整数用变长编码，一条约 40 字节。
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Item {
     /// 接口给的自增 id，用来判重
     pub id: u32,
@@ -69,7 +71,7 @@ pub struct Item {
 }
 
 /// 分享页路径里的日期，压成 3 字节。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Date {
     /// 年份减 2000
     pub year: u8,

@@ -24,32 +24,35 @@
 //! | --- | --- |
 //! | `XI_CAST_TV_URL` | 直接指定设备描述地址，跳过 SSDP 扫描 |
 //! | `XI_CAST_DEVICE_NAME` | 有多台设备时按名字挑，默认 `FastCast` |
-//! | `XI_CAST_FLASH` | 假 flash 文件路径，默认 `xi_cast_flash.bin` |
+//! | `XI_CAST_FLASH` | 假 flash 文件路径，默认 `xi_cast_flash.bin`（状态区另存在同名的 `.state` 文件里） |
 //! | `XI_CAST_POLL_MS` | 查播放状态的间隔，默认 2000 |
 //! | `XI_CAST_SHARE_PAGE` | 设成 1 就直接投分享页地址，不解析 mp4 |
 
 use std::time::Duration;
 
 use xi_cast_core::app::{App, Config};
-use xi_cast_core::store::Catalog;
-use xi_cast_sim::flash::FileFlash;
+use xi_cast_core::store::{self, Catalog};
+use xi_cast_sim::flash::{FileFlash, SECTOR};
 use xi_cast_sim::net::SimNet;
 
-/// 假 flash 给 256KB（板子上分区表里给的是 1MB）。
-/// 对着 2291 条节目够用，而且模拟器每次写都要整份刷盘，别太大。
-const 分区大小: usize = 256 * 1024;
+/// 节目区给 256KB（板子上是 480KB）。约 40 字节一条，装 2300 多条节目绰绰有余；
+/// 而模拟器每次写都要整份刷盘，别太大。
+const 节目区大小: usize = 256 * 1024;
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
 
     let path = std::env::var("XI_CAST_FLASH").unwrap_or_else(|_| "xi_cast_flash.bin".into());
-    let flash = FileFlash::open(&path, 分区大小)?;
-    let mut catalog = Catalog::open(flash).map_err(|e| e.as_str())?;
+    let 节目区 = FileFlash::open(&path, 节目区大小)?;
+    let 状态区 = FileFlash::open(format!("{path}.state"), store::状态区页数 * SECTOR)?;
+    let mut catalog = Catalog::open(节目区, 状态区)
+        .await
+        .map_err(|e| e.as_str())?;
+    let 剩余 = catalog.节目区剩余().await.map_err(|e| e.as_str())?;
     log::info!(
-        "假 flash: {path}（已有 {} 条节目，{} 字节空闲）",
-        catalog.summary().items,
-        catalog.free()
+        "假 flash: {path}（已有 {} 条节目，节目区还剩 {剩余} 字节）",
+        catalog.summary().items
     );
 
     // 直接指定设备时，把它当成「上次记住的那台」写进目录 ——
@@ -60,6 +63,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             log::info!("按 XI_CAST_TV_URL 指定设备: {url}");
             catalog
                 .remember_device("uuid:手动指定", url)
+                .await
                 .map_err(|e| e.as_str())?;
         }
     }

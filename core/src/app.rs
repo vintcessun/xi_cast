@@ -33,7 +33,7 @@ use heapless::{String, Vec};
 
 use crate::net::{self, Net};
 use crate::soap::{self, TransportState};
-use crate::store::{Catalog, Episode, Series};
+use crate::store::{self, Catalog, Episode, Series};
 use crate::upnp::{self, Renderer};
 use crate::url;
 use crate::xmtv::{self, Item, VIDEO_URL_LEN};
@@ -183,7 +183,7 @@ impl Default for Config {
 }
 
 /// 整机。
-pub struct App<N, F> {
+pub struct App<N, F: embedded_storage_async::nor_flash::NorFlash> {
     pub net: N,
     pub catalog: Catalog<F>,
     pub cfg: Config,
@@ -197,7 +197,7 @@ pub struct App<N, F> {
 impl<N, F> App<N, F>
 where
     N: Net,
-    F: embedded_storage::nor_flash::NorFlash + embedded_storage::nor_flash::ReadNorFlash,
+    F: embedded_storage_async::nor_flash::NorFlash,
 {
     pub fn new(net: N, catalog: Catalog<F>, cfg: Config) -> Self {
         Self {
@@ -244,7 +244,12 @@ where
 
         let found = self.scan().await?;
         // 记下来，下次开机就不用扫了
-        if let Err(e) = self.catalog.remember_device(&found.usn, &found.location) {
+        if let Err(e) = self
+            .catalog
+            .remember_device(&found.usn, &found.location)
+            .await
+        {
+            Self::检查存储(&e);
             trace_warn!("记住设备失败: {}", e.as_str());
         }
         Some(found.renderer)
@@ -495,9 +500,10 @@ where
                     到头了 = true;
                     break;
                 }
-                match self.catalog.append_item(item) {
+                match self.catalog.append_item(item).await {
                     Ok(()) => added += 1,
                     Err(e) => {
+                        Self::检查存储(&e);
                         trace_warn!("写入节目失败: {}", e.as_str());
                         return Ok(added);
                     }
@@ -547,8 +553,9 @@ where
             if oldest != 0 && item.publish_time >= oldest {
                 continue;
             }
-            if self.catalog.append_item(item).is_ok() {
-                added += 1;
+            match self.catalog.append_item(item).await {
+                Ok(()) => added += 1,
+                Err(e) => Self::检查存储(&e),
             }
         }
         let 这页有多少 = items.len();
@@ -558,7 +565,9 @@ where
         if 这页有多少 < PAGE {
             // 接口给的比要的少，说明翻到最后一页了
             trace_info!("历史节目补齐，一共 {} 条", self.catalog.summary().items);
-            let _ = self.catalog.mark_backfilled();
+            if let Err(e) = self.catalog.mark_backfilled().await {
+                Self::检查存储(&e);
+            }
         } else if added == 0 {
             // 满满一页却一条都没收下：这一页全是我们已经有的（或者全都解析失败）。
             // 注意**不能**就此认为补完了 —— 中间有一段解析不了的节目时，
@@ -610,13 +619,12 @@ where
         Ok(())
     }
 
-    /// 把一集的分享页解析成视频直链，顺手缓存进 flash。
+    /// 把一集的分享页解析成视频直链。
+    ///
+    /// 以前会把直链缓存进 flash，现在不缓存了：挑戏是随机的，同一集被再次挑中的
+    /// 概率很低，缓存几乎从不命中；而分享页读到第 6KB 就断开，重新解析的代价很小。
+    /// 省掉一种记录类型，存储就简单一截。
     pub async fn resolve(&mut self, episode: &Episode) -> Option<String<VIDEO_URL_LEN>> {
-        if let Ok(Some(cached)) = self.catalog.resolved_url(episode.id) {
-            trace_debug!("直链命中缓存");
-            return Some(cached);
-        }
-
         let path = episode.share_path();
         let target = url::HttpUrl {
             host: xmtv::SHARE_HOST,
@@ -639,11 +647,7 @@ where
             return None;
         }
         let url = scanner.url()?;
-        let out = String::try_from(url).ok()?;
-        if let Err(e) = self.catalog.append_resolved(episode.id, &out) {
-            trace_debug!("直链没缓存下来（不影响播放）: {}", e.as_str());
-        }
-        Some(out)
+        String::try_from(url).ok()
     }
 
     // ------------------------------------------------------------ 投屏
@@ -725,14 +729,28 @@ where
     // ------------------------------------------------------------ 主循环
 
     /// 挑一部戏。
-    pub fn pick(&mut self) -> Option<Series> {
+    pub async fn pick(&mut self) -> Option<Series> {
         let seed = self.net.random();
-        match self.catalog.pick_series(seed) {
+        match self.catalog.pick_series(seed).await {
             Ok(series) => series,
             Err(e) => {
+                Self::检查存储(&e);
                 trace_warn!("挑戏时读 flash 出错: {}", e.as_str());
                 None
             }
+        }
+    }
+
+    /// 运行中碰到存储损坏：交给复位去处理。
+    ///
+    /// 库自己修不好的损坏**只在开机时**处理（[`Catalog::open`] 会擦掉重来）——全仓库
+    /// 只有那一处会主动擦数据。所以这里直接 panic：板子上的 panic 处理函数会软复位，
+    /// 下一次开机就走到那条路上；连续 panic 计数器保证它不会变成狂刷的复位循环。
+    ///
+    /// 其它错误（满了、记录太大）只是这一次没写进去，不值得复位。
+    fn 检查存储(e: &store::Error<F::Error>) {
+        if matches!(e, store::Error::Corrupted | store::Error::Bug) {
+            panic!("flash 损坏（{}），复位后由开机流程修复", e.as_str());
         }
     }
 
@@ -889,7 +907,7 @@ where
         let mut 没真播过 = 0u32;
 
         loop {
-            let Some(series) = self.pick() else {
+            let Some(series) = self.pick().await else {
                 trace_warn!("挑不出戏（目录是空的？）");
                 self.net.sleep_ms(self.cfg.retry_ms).await;
                 return true;

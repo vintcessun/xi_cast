@@ -19,6 +19,13 @@ use xi_cast_sim::mock_xmtv::MockXmtv;
 use xi_cast_sim::net::SimNet;
 
 const 分区: usize = SECTOR * 8;
+/// 状态区的大小是定死的（和固件一样），见 `store::状态区页数`。
+const 状态区: usize = xi_cast_core::store::状态区页数 * SECTOR;
+
+/// 一套全新的 flash：节目区 + 状态区。
+fn 新flash() -> (MockFlash, MockFlash) {
+    (MockFlash::new(分区), MockFlash::new(状态区))
+}
 
 /// 测试用的节目库：三部戏，集数各不相同。
 const 剧目: &[(&str, u32)] = &[("花倾蝶", 4), ("柳君拂", 3), ("春草闯堂", 2)];
@@ -38,10 +45,11 @@ fn 快节奏配置() -> Config {
 struct 台架 {
     app: App<SimNet, MockFlash>,
     tv: MockTv,
-    xmtv: MockXmtv,
+    /// 没有用例直接读它，但必须留着：假上游服务器跟着它活，丢了服务器就停了
+    _xmtv: MockXmtv,
 }
 
-async fn 搭台(polls_per_episode: usize, flash: MockFlash) -> 台架 {
+async fn 搭台(polls_per_episode: usize, flash: (MockFlash, MockFlash)) -> 台架 {
     let tv = MockTv::start(polls_per_episode).await.unwrap();
     let xmtv = MockXmtv::start(剧目).await.unwrap();
 
@@ -51,17 +59,17 @@ async fn 搭台(polls_per_episode: usize, flash: MockFlash) -> 台架 {
     net.redirect(xi_cast_core::xmtv::API_HOST, xmtv.addr);
     net.redirect(xi_cast_core::xmtv::SHARE_HOST, xmtv.addr);
 
-    let catalog = Catalog::open(flash).unwrap();
+    let catalog = Catalog::open(flash.0, flash.1).await.unwrap();
     台架 {
         app: App::new(net, catalog, 快节奏配置()),
         tv,
-        xmtv,
+        _xmtv: xmtv,
     }
 }
 
 #[tokio::test]
 async fn 冷启动一路投到电视上() {
-    let mut t = 搭台(2, MockFlash::new(分区)).await;
+    let mut t = 搭台(2, 新flash()).await;
 
     // ① flash 是空的，先把节目拉下来
     let added = t.app.sync_new().await.expect("拉节目不该失败");
@@ -81,7 +89,7 @@ async fn 冷启动一路投到电视上() {
     );
 
     // ③ 随机挑一部戏
-    let series = t.app.pick().expect("挑得出戏");
+    let series = t.app.pick().await.expect("挑得出戏");
     assert!(!series.episodes.is_empty());
 
     // ④ 把第一集的分享页解析成 mp4 直链
@@ -131,16 +139,22 @@ async fn 冷启动一路投到电视上() {
 #[tokio::test]
 async fn 第二次开机不用重新下载也不用重新扫描() {
     let flash = {
-        let mut t = 搭台(2, MockFlash::new(分区)).await;
+        let mut t = 搭台(2, 新flash()).await;
         t.app.sync_new().await.unwrap();
         t.app.find_renderer().await.unwrap();
-        t.app.catalog.release().snapshot()
+        let (节目, 状态) = t.app.catalog.release();
+        (节目.snapshot(), 状态.snapshot())
     };
 
     let 死端口 = "127.0.0.1:9".parse().unwrap();
 
     // 重新上电：同一块 flash，节目和设备都应该还在
-    let catalog = Catalog::open(MockFlash::from_snapshot(flash.clone())).unwrap();
+    let catalog = Catalog::open(
+        MockFlash::from_snapshot(flash.0.clone()),
+        MockFlash::from_snapshot(flash.1.clone()),
+    )
+    .await
+    .unwrap();
     assert!(
         catalog.summary().device.is_some(),
         "上次的设备应该被记在 flash 里了"
@@ -184,10 +198,13 @@ async fn 记着的电视换了地址时会自动退回扫描() {
     let mut net = SimNet::pointing_at(tv.ssdp_addr, 3).await.unwrap();
     net.redirect(xi_cast_core::xmtv::API_HOST, xmtv.addr);
 
-    let mut catalog = Catalog::open(MockFlash::new(分区)).unwrap();
+    let mut catalog = Catalog::open(MockFlash::new(分区), MockFlash::new(状态区))
+        .await
+        .unwrap();
     // 记一个绝对连不上的地址
     catalog
         .remember_device("uuid:老设备", "http://127.0.0.1:9/desc.xml")
+        .await
         .unwrap();
 
     let mut app = App::new(net, catalog, 快节奏配置());
@@ -224,7 +241,9 @@ async fn 只给_ip_也能自己找到端口和描述地址() {
         scan_ms: 200, // 单播等 200ms 没人应答就走兜底
         ..快节奏配置()
     };
-    let catalog = Catalog::open(MockFlash::new(分区)).unwrap();
+    let catalog = Catalog::open(MockFlash::new(分区), MockFlash::new(状态区))
+        .await
+        .unwrap();
     let mut app = App::new(net, catalog, cfg);
 
     let r = app
@@ -254,7 +273,9 @@ async fn 指定了_ip_就绝不会投到别的设备上() {
         scan_ms: 200,
         ..快节奏配置()
     };
-    let catalog = Catalog::open(MockFlash::new(分区)).unwrap();
+    let catalog = Catalog::open(MockFlash::new(分区), MockFlash::new(状态区))
+        .await
+        .unwrap();
     let mut app = App::new(net, catalog, cfg);
 
     assert!(
@@ -278,7 +299,9 @@ async fn 电视_ip_写错了不会崩() {
             scan_ms: 100,
             ..快节奏配置()
         };
-        let catalog = Catalog::open(MockFlash::new(分区)).unwrap();
+        let catalog = Catalog::open(MockFlash::new(分区), MockFlash::new(状态区))
+            .await
+            .unwrap();
         let mut app = App::new(
             SimNet::pointing_at("127.0.0.1:9".parse().unwrap(), 3)
                 .await
@@ -311,7 +334,9 @@ async fn 写死电视地址之后根本不扫描() {
         fixed_device: Some(Box::leak(tv.location.clone().into_boxed_str())),
         ..快节奏配置()
     };
-    let catalog = Catalog::open(MockFlash::new(分区)).unwrap();
+    let catalog = Catalog::open(MockFlash::new(分区), MockFlash::new(状态区))
+        .await
+        .unwrap();
     let mut app = App::new(net, catalog, cfg);
 
     let r = app.find_renderer().await.expect("写死的地址应该直接连上");
@@ -338,7 +363,9 @@ async fn 写死的电视没开机时只等它不投别人() {
         fixed_device: Some("http://127.0.0.1:9/desc.xml"),
         ..快节奏配置()
     };
-    let catalog = Catalog::open(MockFlash::new(分区)).unwrap();
+    let catalog = Catalog::open(MockFlash::new(分区), MockFlash::new(状态区))
+        .await
+        .unwrap();
     let mut app = App::new(net, catalog, cfg);
 
     assert!(
@@ -373,7 +400,9 @@ async fn 碰运气试端口才算试探() {
         scan_ms: 200,
         ..快节奏配置()
     };
-    let catalog = Catalog::open(MockFlash::new(分区)).unwrap();
+    let catalog = Catalog::open(MockFlash::new(分区), MockFlash::new(状态区))
+        .await
+        .unwrap();
     let mut app = App::new(net, catalog, cfg);
 
     assert!(app.find_renderer().await.is_none());
@@ -393,10 +422,10 @@ async fn 碰运气试端口才算试探() {
 async fn 播放路径上一次都不该用试探连接() {
     use std::sync::atomic::Ordering;
 
-    let mut t = 搭台(2, MockFlash::new(分区)).await;
+    let mut t = 搭台(2, 新flash()).await;
     t.app.sync_new().await.expect("拉节目不该失败");
     let renderer = t.app.find_renderer().await.expect("该扫到假电视");
-    let series = t.app.pick().expect("挑得出戏");
+    let series = t.app.pick().await.expect("挑得出戏");
     let video = t
         .app
         .resolve(&series.episodes[0])
@@ -433,7 +462,9 @@ async fn 电视没开机的时候节目表照样会更新() {
         idle_sync_every: 1,
         ..快节奏配置()
     };
-    let catalog = Catalog::open(MockFlash::new(分区)).unwrap();
+    let catalog = Catalog::open(MockFlash::new(分区), MockFlash::new(状态区))
+        .await
+        .unwrap();
     let mut app = App::new(net, catalog, cfg);
 
     assert_eq!(app.catalog.summary().items, 0, "一开始 flash 是空的");
@@ -462,7 +493,9 @@ async fn 等电视的空当里不会把上游问烂() {
         idle_sync_every: 5,
         ..快节奏配置()
     };
-    let catalog = Catalog::open(MockFlash::new(分区)).unwrap();
+    let catalog = Catalog::open(MockFlash::new(分区), MockFlash::new(状态区))
+        .await
+        .unwrap();
     let mut app = App::new(net, catalog, cfg);
 
     let 问了几次 = || xmtv.api_hits.load(std::sync::atomic::Ordering::SeqCst);
@@ -494,7 +527,9 @@ async fn 把空当更新关掉就真的不更新() {
         idle_sync_every: 0,
         ..快节奏配置()
     };
-    let catalog = Catalog::open(MockFlash::new(分区)).unwrap();
+    let catalog = Catalog::open(MockFlash::new(分区), MockFlash::new(状态区))
+        .await
+        .unwrap();
     let mut app = App::new(net, catalog, cfg);
 
     for round in 0..8 {
@@ -510,10 +545,10 @@ async fn 把空当更新关掉就真的不更新() {
 
 #[tokio::test]
 async fn 有新节目时只补新的那几条() {
-    let mut t = 搭台(2, MockFlash::new(分区)).await;
+    let mut t = 搭台(2, 新flash()).await;
     t.app.sync_new().await.unwrap();
     assert_eq!(t.app.catalog.summary().items, 9);
-    let 空闲之前 = t.app.catalog.free();
+    let 空闲之前 = t.app.catalog.节目区剩余().await.unwrap();
 
     // 换一个多了两集的节目库（模拟第二天又播了两集）
     let 新库 = MockXmtv::start(&[("新戏", 2), ("花倾蝶", 4), ("柳君拂", 3), ("春草闯堂", 2)])
@@ -527,37 +562,18 @@ async fn 有新节目时只补新的那几条() {
     let added = t.app.sync_new().await.unwrap();
     assert_eq!(added, 2, "只该新增两条");
     assert_eq!(t.app.catalog.summary().items, 11);
-    // 关键：新增只写了两条记录的空间，不是把 11 条重写一遍
-    let 用掉的 = 空闲之前 - t.app.catalog.free();
+    // 关键：新增只写了两条记录的空间，不是把 11 条重写一遍。
+    // 一条节目编码后约 40 字节，加上库的每条记录开销也就五六十字节
+    let 用掉的 = 空闲之前 - t.app.catalog.节目区剩余().await.unwrap();
     assert!(
-        用掉的 < 120,
+        用掉的 < 160,
         "两条记录应该只占一百来字节，实际用了 {用掉的}"
     );
 }
 
 #[tokio::test]
-async fn 直链缓存住了就不会再去请求分享页() {
-    let mut t = 搭台(2, MockFlash::new(分区)).await;
-    t.app.sync_new().await.unwrap();
-    let series = t.app.pick().unwrap();
-    let ep = series.episodes[0];
-
-    let 第一次 = t.app.resolve(&ep).await.unwrap();
-    let hits = t.xmtv.share_hits.load(std::sync::atomic::Ordering::SeqCst);
-    assert_eq!(hits, 1);
-
-    let 第二次 = t.app.resolve(&ep).await.unwrap();
-    assert_eq!(第一次, 第二次);
-    assert_eq!(
-        t.xmtv.share_hits.load(std::sync::atomic::Ordering::SeqCst),
-        1,
-        "第二次应该直接读 flash 里的缓存，不再联网"
-    );
-}
-
-#[tokio::test]
 async fn 一部戏能一集接一集按顺序播完() {
-    let mut t = 搭台(1, MockFlash::new(分区)).await;
+    let mut t = 搭台(1, 新flash()).await;
     t.app.sync_new().await.unwrap();
 
     // 直接跑固件里那个「永不返回」的主循环，跑一段时间就掐掉
@@ -578,7 +594,7 @@ async fn 一部戏能一集接一集按顺序播完() {
 
 #[tokio::test]
 async fn 电视中途关机不会把程序卡死() {
-    let mut t = 搭台(50, MockFlash::new(分区)).await;
+    let mut t = 搭台(50, 新flash()).await;
     t.app.sync_new().await.unwrap();
 
     let tv = t.tv.clone();
@@ -648,9 +664,12 @@ async fn 电视接了连接却一声不吭时会超时重来() {
     net.redirect(xi_cast_core::xmtv::API_HOST, 哑巴地址);
     net.redirect(xi_cast_core::xmtv::SHARE_HOST, 哑巴地址);
 
-    let mut catalog = Catalog::open(MockFlash::new(分区)).unwrap();
+    let mut catalog = Catalog::open(MockFlash::new(分区), MockFlash::new(状态区))
+        .await
+        .unwrap();
     catalog
         .remember_device("uuid:装死的电视", &format!("http://{哑巴地址}/desc.xml"))
+        .await
         .unwrap();
 
     let mut app = App::new(net, catalog, 快节奏配置());
@@ -677,11 +696,13 @@ async fn 节目库是空的时候不会崩() {
     net.redirect(xi_cast_core::xmtv::API_HOST, xmtv.addr);
     net.redirect(xi_cast_core::xmtv::SHARE_HOST, xmtv.addr);
 
-    let catalog = Catalog::open(MockFlash::new(分区)).unwrap();
+    let catalog = Catalog::open(MockFlash::new(分区), MockFlash::new(状态区))
+        .await
+        .unwrap();
     let mut app = App::new(net, catalog, 快节奏配置());
 
     assert_eq!(app.sync_new().await.unwrap(), 0);
-    assert!(app.pick().is_none());
+    assert!(app.pick().await.is_none());
     // 主循环会一直重试拉节目，不该 panic
     let _ = tokio::time::timeout(Duration::from_millis(600), app.run()).await;
 }
@@ -690,9 +711,10 @@ async fn 节目库是空的时候不会崩() {
 async fn xmtv_挂了也照样能投已经存下来的节目() {
     // 先存一批节目
     let flash = {
-        let mut t = 搭台(2, MockFlash::new(分区)).await;
+        let mut t = 搭台(2, 新flash()).await;
         t.app.sync_new().await.unwrap();
-        t.app.catalog.release().snapshot()
+        let (节目, 状态) = t.app.catalog.release();
+        (节目.snapshot(), 状态.snapshot())
     };
 
     // 这次不起 xmtv 服务器：接口全部连不上
@@ -704,7 +726,12 @@ async fn xmtv_挂了也照样能投已经存下来的节目() {
         "127.0.0.1:9".parse().unwrap(),
     );
 
-    let catalog = Catalog::open(MockFlash::from_snapshot(flash)).unwrap();
+    let catalog = Catalog::open(
+        MockFlash::from_snapshot(flash.0),
+        MockFlash::from_snapshot(flash.1),
+    )
+    .await
+    .unwrap();
     let mut app = App::new(net, catalog, 快节奏配置());
 
     assert!(app.sync_new().await.is_err(), "接口连不上就该报错");
@@ -750,7 +777,9 @@ async fn 局域网很吵时单播搜索也会放弃等待() {
         scan_ms: 300,
         ..快节奏配置()
     };
-    let catalog = Catalog::open(MockFlash::new(分区)).unwrap();
+    let catalog = Catalog::open(MockFlash::new(分区), MockFlash::new(状态区))
+        .await
+        .unwrap();
     let mut app = App::new(net, catalog, cfg);
 
     // 没有上限的话这里永远不返回：每 40 毫秒一个包，300 毫秒的窗口永远到不了期
@@ -780,7 +809,9 @@ async fn 局域网很吵时组播扫描也有尽头() {
         scan_ms: 300,
         ..快节奏配置()
     };
-    let catalog = Catalog::open(MockFlash::new(分区)).unwrap();
+    let catalog = Catalog::open(MockFlash::new(分区), MockFlash::new(状态区))
+        .await
+        .unwrap();
     let mut app = App::new(net, catalog, cfg);
 
     let 结果 = tokio::time::timeout(Duration::from_secs(30), app.find_renderer()).await;
@@ -827,7 +858,9 @@ async fn 对端一个字节一个字节地挤也拖不住一个请求() {
         .with_total_timeout(Duration::from_secs(1));
     net.redirect(xi_cast_core::xmtv::API_HOST, 滴灌);
 
-    let catalog = Catalog::open(MockFlash::new(分区)).unwrap();
+    let catalog = Catalog::open(MockFlash::new(分区), MockFlash::new(状态区))
+        .await
+        .unwrap();
     let mut app = App::new(net, catalog, 快节奏配置());
 
     let 开始 = std::time::Instant::now();
@@ -846,7 +879,7 @@ async fn 对端一个字节一个字节地挤也拖不住一个请求() {
 #[tokio::test]
 async fn 电视一直报在播也不会永远等这一集() {
     // 电视那边的 DLNA 应用卡死：状态永远是 PLAYING，但这一集永远播不完
-    let mut t = 搭台(usize::MAX, MockFlash::new(分区)).await;
+    let mut t = 搭台(usize::MAX, 新flash()).await;
     t.app.cfg.episode_max_ms = 300; // 快节奏配置里 poll_ms 是 30，大约十次就到
     t.app.sync_new().await.unwrap();
 

@@ -28,22 +28,44 @@
 //!
 //! * **写要小块、要短。** cache 关着的时候 WiFi 收不了包。所以目录是
 //!   「一条记录一次写」（几十字节），而不是攒一大批一起写。
-//! * **第一次开机的整块擦除放在联网之前做。** 擦一个 256KB 的 bank 是
-//!   64 个扇区，累计几百毫秒 cache 是关着的；这时候还没连 WiFi，
-//!   没有连接会因此断掉。
+//! * **开机时的检查和兜底擦除放在联网之前做。** 万一 flash 坏到要整个擦掉
+//!   （见 `Catalog::open`），擦 512KB 是 128 个扇区，累计好几秒 cache 是关着的；
+//!   这时候还没连 WiFi，没有连接会因此断掉。
+//!
+//! # 一块 flash 切成两段
+//!
+//! 目录要两块独立的区域（节目区一个 queue、状态区一个 map，见 `core::store`）。
+//! 物理上是同一块 flash，用 embassy-embedded-hal 的 `Partition` 切开，
+//! 两段共用一个互斥锁 —— 都是官方组件，不需要自己写适配层。
 //!
 //! [`MultiCoreStrategy::Error`]: https://docs.rs/esp-storage
 
+use embassy_embedded_hal::adapter::{BlockingAsync, YieldingAsync};
+use embassy_embedded_hal::flash::partition::Partition;
+use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
+use embassy_sync::mutex::Mutex;
 use esp_bootloader_esp_idf::partitions::{
     self, PARTITION_TABLE_MAX_LEN, PartitionEntry, PartitionTable,
 };
 use esp_storage::FlashStorage;
+use xi_cast_core::store;
+
+use crate::mk_static;
 
 /// 分区表里那块数据分区叫什么（见 `firmware/partitions.csv`）。
 pub const PARTITION_LABEL: &str = "xicast";
 
-/// 存节目的那块 flash。
-pub type CatalogFlash = partitions::FlashRegion<'static, FlashStorage<'static>>;
+/// 包好的整块 flash。一层一层是这么来的，每层都是官方组件、各有用处：
+///
+/// * `FlashStorage`：esp-storage 的**同步** flash；
+/// * `BlockingAsync`：同步转异步 —— sequential-storage 只认异步接口；
+/// * `YieldingAsync`：每次 flash 操作之后让出一下 CPU。擦写本身在硬件上就是
+///   阻塞的（代码从 flash 直接执行，擦写时 cache 必须关着），变不成真正的非阻塞；
+///   能做的只是在两次操作之间让 WiFi 和网络栈插进来跑一下。
+type 整块 = YieldingAsync<BlockingAsync<&'static mut FlashStorage<'static>>>;
+
+/// 目录用的一段区域（节目区或状态区）。
+pub type CatalogFlash = Partition<'static, CriticalSectionRawMutex, 整块>;
 
 #[derive(Debug)]
 pub enum Error {
@@ -51,29 +73,44 @@ pub enum Error {
     TableUnreadable,
     /// 分区表里没有叫 `xicast` 的分区
     NotFound,
+    /// 分区太小，放不下状态区再加两页节目区
+    TooSmall,
 }
 
-/// 按名字找到数据分区，返回一块只覆盖它、偏移量已经算好的存储。
+/// 按名字找到数据分区，切成 `(节目区, 状态区)` 两段。
 ///
-/// 缓冲区要 `'static`：分区表项借用着它，而这块存储要用到关机为止。
+/// 状态区在前、大小固定（`store::状态区页数` 页），剩下的全给节目区。
 pub fn open(
     flash: &'static mut FlashStorage<'static>,
     table_buf: &'static mut [u8; PARTITION_TABLE_MAX_LEN],
-) -> Result<CatalogFlash, Error> {
-    let table: PartitionTable<'static> =
-        partitions::read_partition_table(flash, table_buf).map_err(|_| Error::TableUnreadable)?;
+) -> Result<(CatalogFlash, CatalogFlash), Error> {
+    // 先借用着 flash 读分区表，把偏移和长度抄出来；之后 flash 整个交给适配器
+    let (偏移, 长度) = {
+        let table: PartitionTable<'static> =
+            partitions::read_partition_table(&mut *flash, table_buf)
+                .map_err(|_| Error::TableUnreadable)?;
+        let entry: PartitionEntry<'static> = table
+            .iter()
+            .find(|e| e.label_as_str() == PARTITION_LABEL)
+            .ok_or(Error::NotFound)?;
+        (entry.offset(), entry.len())
+    };
 
-    let entry: PartitionEntry<'static> = table
-        .iter()
-        .find(|e| e.label_as_str() == PARTITION_LABEL)
-        .ok_or(Error::NotFound)?;
-
+    let 页 = FlashStorage::SECTOR_SIZE;
+    let 状态区大小 = store::状态区页数 as u32 * 页;
+    if 长度 < 状态区大小 + 2 * 页 {
+        return Err(Error::TooSmall);
+    }
     log::info!(
-        "找到数据分区 {}：偏移 {:#x}，大小 {} 字节",
-        PARTITION_LABEL,
-        entry.offset(),
-        entry.len()
+        "找到数据分区 {PARTITION_LABEL}：偏移 {偏移:#x}，大小 {长度} 字节          （状态区 {状态区大小} + 节目区 {}）",
+        长度 - 状态区大小
     );
 
-    Ok(entry.as_embedded_storage(flash))
+    let 共享 = mk_static!(
+        Mutex<CriticalSectionRawMutex, 整块>,
+        Mutex::new(YieldingAsync::new(BlockingAsync::new(flash)))
+    );
+    let 状态区 = Partition::new(共享, 偏移, 状态区大小);
+    let 节目区 = Partition::new(共享, 偏移 + 状态区大小, 长度 - 状态区大小);
+    Ok((节目区, 状态区))
 }

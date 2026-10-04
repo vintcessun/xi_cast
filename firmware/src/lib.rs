@@ -18,6 +18,6 @@ pub mod storage;
 macro_rules! mk_static {
     ($t:ty, $val:expr) => {{
         static CELL: static_cell::StaticCell<$t> = static_cell::StaticCell::new();
-        CELL.uninit().write(($val))
+        CELL.uninit().write($val)
     }};
 }

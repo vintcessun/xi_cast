@@ -1,4 +1,4 @@
-//! xi_cast 的「大脑」：投屏协议、节目数据解析、flash 里的追加式目录。
+//! xi_cast 的「大脑」：投屏协议、节目数据解析、flash 里的节目目录。
 //!
 //! 这个 crate 是 `no_std` 且**不分配内存**的，所有缓冲区由调用方给。
 //! 它同时被两个地方用：
@@ -15,7 +15,7 @@
 //! ```text
 //!   ssdp  ──找到设备地址──▶  upnp  ──控制入口──▶  soap  ──▶ 电视
 //!   xmtv  ──节目列表────▶  store ──随机挑一部──▶  ↑
-//!                          （flash 追加式日志）
+//!                          （flash 目录，sequential-storage）
 //! ```
 
 #![cfg_attr(not(test), no_std)]

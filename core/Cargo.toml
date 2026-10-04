@@ -6,12 +6,24 @@ version.workspace = true
 description = "投屏协议 + 追加式 flash 目录，no_std，固件和电脑模拟器共用同一份代码"
 
 [dependencies]
-heapless.workspace = true
+# serde 特性：节目和设备记录用 postcard 编码，heapless 的 String 要能序列化
+heapless = { workspace = true, features = ["serde"] }
 
 # flash 抽象直接复用嵌入式生态的标准 trait，这样固件里的 esp-storage
 # 和模拟器里的假 flash 是同一套接口，测试测的就是上板要跑的那份代码。
-embedded-storage  = "0.3.1"
-embedded-io-async = "0.7.0"
+embedded-storage-async = "0.4.1"
+embedded-io-async      = "0.7.0"
+
+# 存储交给 sequential-storage（tweedegolf 维护）：CRC、掉电恢复、磨损均衡
+# 这些嵌入式存储的基本功，以前都是手写的。
+#
+# **故意不开它的 `postcard` 特性**：它声明 postcard 依赖时没关默认特性，
+# 一开就会连带拉进 heapless 0.7，和我们的 0.9 同时编进去（能编过，但两份
+# 类型不互通、固件变大）。所以 postcard 由我们自己依赖、自己编解码，
+# map 里直接存编码好的字节（库已经为 `&[u8]` 实现了 Value）。
+sequential-storage = "8.0.2"
+postcard           = { version = "1.1.3", default-features = false }
+serde              = { version = "1.0.228", default-features = false, features = ["derive"] }
 
 # HTTP 响应头和 chunked 分块长度交给 httparse（hyper 用的就是它，7 亿多下载）。
 # 以前是手写的，出过一次分片 bug：WiFi 上响应头被切成 300/512/512 字节时
