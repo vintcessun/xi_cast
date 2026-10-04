@@ -10,7 +10,11 @@
 //! * 设备描述里放两个服务（RenderingControl 和 AVTransport），
 //!   逼着代码去挑对的那一个；
 //! * SOAP 请求会检查 `SOAPAction` 头，不对就返回 500 —— 真设备就是这样；
-//! * 播放状态会按「查几次之后就报播完」变化，用来验证自动切集。
+//! * 播放状态会按「查几次之后就报播完」变化，用来验证自动切集；
+//! * 有一个播放进度钟：每被查一次「在播」就往前走一段，`GetPositionInfo` 报它，
+//!   `Seek` 改它。可以开一段「缓冲期」，这期间报 TRANSITIONING、**拒绝 Seek**
+//!   （很多真设备就是这样，返回 UPnP 错误 701）—— 用来逼代码等到真的开播再跳；
+//! * 还能模拟几种现场情况：有人拿遥控器拖进度条、暂停、画面冻住、根本不报位置。
 
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
@@ -51,6 +55,21 @@ pub struct TvState {
     polls_per_episode: usize,
     /// 设为 true 之后所有 SOAP 一律返回 500，模拟电视被关掉
     pub offline: bool,
+    /// 这一集播到第几秒
+    pub position: u32,
+    /// 收到过的 Seek 目标（秒），按顺序
+    pub seeks: Vec<u32>,
+    /// 每被查一次「在播」，进度往前走多少秒
+    pub 每次查询前进秒: u32,
+    /// 每次 Play 之后先缓冲几次查询（报 TRANSITIONING、拒绝 Seek）
+    缓冲几次: usize,
+    缓冲还剩: usize,
+    /// 暂停着：报 PAUSED_PLAYBACK，进度不走
+    pub 暂停: bool,
+    /// 画面冻住：照样报 PLAYING，但进度不走 —— 电视端 DLNA 应用卡死就是这样
+    pub 冻住: bool,
+    /// 不支持查位置：`GetPositionInfo` 回 NOT_IMPLEMENTED
+    pub 不报位置: bool,
 }
 
 #[derive(Clone)]
@@ -139,6 +158,7 @@ impl MockTv {
 
         let state = Arc::new(Mutex::new(TvState {
             polls_per_episode,
+            每次查询前进秒: 30,
             ..Default::default()
         }));
 
@@ -217,6 +237,39 @@ impl MockTv {
     /// 模拟拔电视电源。
     pub fn go_offline(&self) {
         self.state().offline = true;
+    }
+
+    /// 有人拿遥控器把进度条拖到了第几秒。
+    pub fn set_position(&self, 秒: u32) {
+        self.state().position = 秒;
+    }
+
+    /// 以后每次 Play 都先缓冲 `n` 次查询（期间报 TRANSITIONING、拒绝 Seek）。
+    pub fn set_buffering(&self, n: usize) {
+        let mut st = self.state();
+        st.缓冲几次 = n;
+        st.缓冲还剩 = n;
+    }
+
+    pub fn seeks(&self) -> Vec<u32> {
+        self.state().seeks.clone()
+    }
+}
+
+/// `H:MM:SS` 格式，和 UPnP 里 `RelTime`、`Target` 用的一样。
+fn 时间文本(秒: u32) -> String {
+    format!("{}:{:02}:{:02}", 秒 / 3600, (秒 % 3600) / 60, 秒 % 60)
+}
+
+fn 解析时间(text: &str) -> Option<u32> {
+    let 份: Vec<u32> = text
+        .trim()
+        .split(':')
+        .map(|p| p.parse().ok())
+        .collect::<Option<_>>()?;
+    match 份.as_slice() {
+        [h, m, s] => Some(h * 3600 + m * 60 + s),
+        _ => None,
     }
 }
 
@@ -339,6 +392,8 @@ fn handle_soap(head: &str, body: &str, state: &Arc<Mutex<TvState>>) -> String {
             st.uris.push(uri.clone());
             st.current_uri = Some(uri);
             st.polls_left = st.polls_per_episode;
+            st.position = 0;
+            st.暂停 = false;
             soap_ok("SetAVTransportURI", "")
         }
         "Play" => {
@@ -348,6 +403,7 @@ fn handle_soap(head: &str, body: &str, state: &Arc<Mutex<TvState>>) -> String {
             }
             st.play_count += 1;
             st.polls_left = st.polls_per_episode;
+            st.缓冲还剩 = st.缓冲几次;
             soap_ok("Play", "")
         }
         "Stop" => {
@@ -357,8 +413,16 @@ fn handle_soap(head: &str, body: &str, state: &Arc<Mutex<TvState>>) -> String {
         "GetTransportInfo" => {
             let transport = if st.current_uri.is_none() {
                 "NO_MEDIA_PRESENT"
+            } else if st.暂停 {
+                "PAUSED_PLAYBACK"
+            } else if st.缓冲还剩 > 0 {
+                st.缓冲还剩 -= 1;
+                "TRANSITIONING"
             } else if st.polls_left > 0 {
                 st.polls_left -= 1;
+                if !st.冻住 {
+                    st.position += st.每次查询前进秒;
+                }
                 "PLAYING"
             } else {
                 "STOPPED"
@@ -371,6 +435,34 @@ fn handle_soap(head: &str, body: &str, state: &Arc<Mutex<TvState>>) -> String {
                      <CurrentSpeed>1</CurrentSpeed>"
                 ),
             )
+        }
+        "GetPositionInfo" => {
+            let rel = if st.不报位置 {
+                "NOT_IMPLEMENTED".to_string()
+            } else {
+                时间文本(st.position)
+            };
+            soap_ok(
+                "GetPositionInfo",
+                &format!(
+                    "<Track>1</Track><TrackDuration>1:30:00</TrackDuration>                     <RelTime>{rel}</RelTime><AbsTime>{rel}</AbsTime>"
+                ),
+            )
+        }
+        "Seek" => {
+            if st.current_uri.is_none() {
+                return soap_fault(701, "还没有媒体");
+            }
+            if st.缓冲还剩 > 0 {
+                // 很多真设备在缓冲期间就是这样拒绝 Seek 的
+                return soap_fault(701, "还在缓冲，现在不能跳");
+            }
+            let Some(秒) = element(body, "Target").and_then(|t| 解析时间(&t)) else {
+                return soap_fault(402, "Target 看不懂");
+            };
+            st.position = 秒;
+            st.seeks.push(秒);
+            soap_ok("Seek", "")
         }
         _ => soap_fault(401, "不支持的动作"),
     }

@@ -117,6 +117,8 @@ pub struct SimNet {
     /// 电视一忙就判它失联 —— 这正是真机上踩过的坑。
     pub 正经连接次数: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     pub 试探连接次数: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    /// 模拟板子上的 BOOT 键：测试里把它置成 true，就等于按了一下
+    pub 换台键: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl SimNet {
@@ -135,6 +137,7 @@ impl SimNet {
             total_timeout: 请求总时限,
             正经连接次数: Default::default(),
             试探连接次数: Default::default(),
+            换台键: Default::default(),
         })
     }
 
@@ -150,11 +153,14 @@ impl SimNet {
             total_timeout: 请求总时限,
             正经连接次数: Default::default(),
             试探连接次数: Default::default(),
+            换台键: Default::default(),
         })
     }
 
     /// 把一个主机名解析到指定地址。
     pub fn redirect(&mut self, host: &str, to: SocketAddr) {
+        // 同一个主机名再指一次就是改指向（测试里用来模拟「外网恢复了」）
+        self.overrides.retain(|(h, _)| h != host);
         self.overrides.push((host.to_string(), to));
     }
 
@@ -262,6 +268,11 @@ impl Net for SimNet {
             Ok(Err(e)) => Err(Error::Io(e)),
             Err(_) => Ok(None),
         }
+    }
+
+    fn skip_requested(&mut self) -> bool {
+        // 读到就清掉：一次按键只换一部
+        self.换台键.swap(false, std::sync::atomic::Ordering::SeqCst)
     }
 
     async fn sleep_ms(&mut self, ms: u32) {

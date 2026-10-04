@@ -35,6 +35,7 @@ fn wifi_credentials() {
     println!("cargo:rerun-if-env-changed=TV_IP");
     println!("cargo:rerun-if-env-changed=WIFI_BSSID");
     println!("cargo:rerun-if-env-changed=WIFI_CHANNEL");
+    println!("cargo:rerun-if-env-changed=CHECKPOINT_SECS");
 
     let text = std::fs::read_to_string("wifi.toml").unwrap_or_default();
     let mut ssid = String::new();
@@ -43,6 +44,7 @@ fn wifi_credentials() {
     let mut tv_ip = String::new();
     let mut bssid = String::new();
     let mut channel = String::new();
+    let mut checkpoint_secs = String::new();
     for line in text.lines() {
         let line = line.trim();
         if line.starts_with('#') {
@@ -59,6 +61,7 @@ fn wifi_credentials() {
             "tv_ip" => tv_ip = value,
             "bssid" => bssid = value,
             "channel" => channel = value,
+            "checkpoint_secs" => checkpoint_secs = value,
             _ => {}
         }
     }
@@ -70,6 +73,7 @@ fn wifi_credentials() {
     let tv_ip = std::env::var("TV_IP").unwrap_or(tv_ip);
     let bssid = std::env::var("WIFI_BSSID").unwrap_or(bssid);
     let channel = std::env::var("WIFI_CHANNEL").unwrap_or(channel);
+    let checkpoint_secs = std::env::var("CHECKPOINT_SECS").unwrap_or(checkpoint_secs);
 
     // 只有**真的配错了**才用 cargo:warning。
     //
@@ -88,6 +92,7 @@ fn wifi_credentials() {
     println!("cargo:rustc-env=TV_IP={tv_ip}");
     println!("cargo:rustc-env=WIFI_BSSID={bssid}");
     println!("cargo:rustc-env=WIFI_CHANNEL={channel}");
+    println!("cargo:rustc-env=CHECKPOINT_SECS={checkpoint_secs}");
 }
 
 fn linker_be_nice() {

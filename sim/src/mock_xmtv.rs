@@ -32,8 +32,15 @@ pub struct MockXmtv {
     pub entries: Arc<Vec<Entry>>,
     /// 列表接口被请求了几次（用来验证「增量更新只翻一页」）
     pub api_hits: Arc<AtomicUsize>,
-    /// 分享页被请求了几次（用来验证直链缓存真的生效了）
+    /// 分享页被请求了几次
     pub share_hits: Arc<AtomicUsize>,
+    /// 这些 slug 的分享页照样回 200、整页发完，但里面**没有视频** ——
+    /// 用来测「这一集真坏了，该跳过」
+    pub 没视频: Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
+    /// 打开之后**所有**分享页都没有视频：模拟 WAF 回了一个 200 的验证页
+    pub 全都没视频: Arc<std::sync::atomic::AtomicBool>,
+    /// 被请求过的分享页 slug，按顺序（看「往没往下跳」用）
+    pub 请求过: Arc<std::sync::Mutex<Vec<String>>>,
 }
 
 impl MockXmtv {
@@ -49,6 +56,9 @@ impl MockXmtv {
             entries,
             api_hits,
             share_hits,
+            没视频: Default::default(),
+            全都没视频: Default::default(),
+            请求过: Default::default(),
         };
 
         let server = me.clone();
@@ -132,7 +142,14 @@ impl MockXmtv {
                 .await?;
                 return Ok(());
             }
-            let body = share_page(&slug);
+            self.请求过.lock().unwrap().push(slug.clone());
+            let 坏的 = self.全都没视频.load(Ordering::SeqCst)
+                || self.没视频.lock().unwrap().contains(&slug);
+            let body = if 坏的 {
+                share_page_without_video()
+            } else {
+                share_page(&slug)
+            };
             sock.write_all(
                 format!(
                     "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
@@ -223,6 +240,17 @@ fn build_catalog(series: &[(&str, u32)]) -> Vec<Entry> {
     // 接口是按发布时间倒序给的
     out.reverse();
     out
+}
+
+/// 一张完整的、但里面没有视频的分享页（43KB，整页发完）。
+fn share_page_without_video() -> String {
+    let mut html =
+        String::from("<!DOCTYPE html><html><head><title>斗阵来看戏</title></head><body>");
+    while html.len() < 43_000 {
+        html.push_str("<div class=\"filler\">这一页里没有视频。</div>");
+    }
+    html.push_str("</body></html>");
+    html
 }
 
 /// 分享页：真页面 43KB，`<source src=>` 在第 5712 字节。

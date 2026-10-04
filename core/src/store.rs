@@ -16,7 +16,7 @@
 //! ```text
 //!  xicast 分区（512KB）
 //!  ┌──── 状态区 32KB ────┬──────────────────── 节目区 480KB ────────────────────┐
-//!  │ map：设备、补齐标志 │ queue：一条条节目，只追加                              │
+//!  │ map：设备、进度…    │ queue：一条条节目，只追加                              │
 //!  └─────────────────────┴────────────────────────────────────────────────────────┘
 //! ```
 //!
@@ -26,7 +26,8 @@
 //!   **每一条**做一次全区查找（看它在别处有没有更新的值）。把 2300 条节目当成
 //!   2300 个 key 的话，回收一页要读约 32MB flash、卡好几秒 —— 而且是用了一两个月、
 //!   区域写满之后才开始出现。queue 没有这个问题：它不需要按 key 查找。
-//! * **零碎状态 → map。** 只有几个 key，但会反复改写，这正是 map 擅长的：
+//! * **零碎状态 → map。** 设备、补齐标志、播放进度：只有几个 key，但会反复改写
+//!   （进度五分钟写一次），这正是 map 擅长的：
 //!   同一个 key 再写一次就是新值，旧值由库自己回收。配了 key 指针缓存，
 //!   回收时不用全区扫描。
 //!
@@ -85,6 +86,8 @@ mod key {
     pub const 设备: u8 = 1;
     /// 历史节目补齐了没有
     pub const 补齐: u8 = 2;
+    /// 播到哪儿了：`[集的 id, 第几秒]`，id 为 0 表示没有进度
+    pub const 进度: u8 = 3;
 }
 
 /// 节目区不用缓存：queue 本来就是顺着读的。
@@ -178,6 +181,23 @@ pub struct Series {
     pub episodes: Vec<Episode, MAX_EPISODES>,
 }
 
+/// 播到哪儿了。
+///
+/// **为什么存集的 id 而不是「第几集」**：序号不稳定。往回补历史节目时会插进来
+/// 比现有都老的几集，而 [`Series::episodes`] 是按播出时间排的，同一集的下标第二天
+/// 就变了。id 是上游给的，不会变。
+///
+/// **为什么不连剧目名一起存**：用 id 反查就有（[`Catalog::title_of`]），而且要播
+/// 这一集本来就得从节目表里读它的分享页地址 —— 那条节目要是不在了，存了剧目名
+/// 也播不了。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Progress {
+    pub episode_id: u32,
+    /// 这一集播到第几秒。这个数来自**电视自己报的位置**，不是我们数的 ——
+    /// 有人拿遥控器拖过进度条的话，该跟着电视走
+    pub 位置秒: u32,
+}
+
 /// 开机时扫一遍得到的全部情况，之后增量维护。
 #[derive(Debug, Clone, Default)]
 pub struct Summary {
@@ -191,6 +211,8 @@ pub struct Summary {
     pub backfilled: bool,
     /// 上次记住的设备
     pub device: Option<RememberedDevice>,
+    /// 上次播到哪儿了
+    pub progress: Option<Progress>,
 }
 
 impl Summary {
@@ -284,6 +306,16 @@ impl<F: NorFlash> Catalog<F> {
             }
         }
         s.device = self.读设备().await?;
+        s.progress = self
+            .状态
+            .fetch_item::<[u32; 2]>(&mut self.buf, &key::进度)
+            .await?
+            .and_then(|[id, 秒]| {
+                (id != 0).then_some(Progress {
+                    episode_id: id,
+                    位置秒: 秒,
+                })
+            });
         s.backfilled = self
             .状态
             .fetch_item::<bool>(&mut self.buf, &key::补齐)
@@ -361,6 +393,58 @@ impl<F: NorFlash> Catalog<F> {
             .await?;
         self.summary.device = Some(device);
         Ok(())
+    }
+
+    /// 记下播到哪儿了。
+    ///
+    /// 和上次一模一样就不写：电视暂停着不动的时候位置一直是同一个数，
+    /// 不去重的话会一直写，白白多回收几次。
+    pub async fn save_progress(
+        &mut self,
+        episode_id: u32,
+        位置秒: u32,
+    ) -> Result<(), Error<F::Error>> {
+        let 新的 = Progress {
+            episode_id, 位置秒
+        };
+        if self.summary.progress == Some(新的) {
+            return Ok(());
+        }
+        self.状态
+            .store_item(&mut self.buf, &key::进度, &[episode_id, 位置秒])
+            .await?;
+        self.summary.progress = Some(新的);
+        Ok(())
+    }
+
+    /// 清掉进度（下次开机随机挑一部）。用 id 为 0 表示「没有」：
+    /// 删除一个 key 要求 flash 支持重复写同一个字，写个 0 就不用。
+    pub async fn clear_progress(&mut self) -> Result<(), Error<F::Error>> {
+        if self.summary.progress.is_none() {
+            return Ok(());
+        }
+        self.状态
+            .store_item(&mut self.buf, &key::进度, &[0u32, 0])
+            .await?;
+        self.summary.progress = None;
+        Ok(())
+    }
+
+    /// 某一集属于哪部戏。开机续播时拿存下来的集 id 反查剧目名。
+    pub async fn title_of(
+        &mut self,
+        episode_id: u32,
+    ) -> Result<Option<String<TITLE_LEN>>, Error<F::Error>> {
+        let mut found = None;
+        self.for_each_item(|item| {
+            if item.id == episode_id {
+                found = Some(item.title.clone());
+                return false;
+            }
+            true
+        })
+        .await?;
+        Ok(found)
     }
 
     /// 标记历史节目已经补齐（以后开机就只查当天新增的了）。

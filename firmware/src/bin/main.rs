@@ -34,6 +34,7 @@ use embassy_net::dns::DnsQueryType;
 use embassy_net::{Runner, StackResources};
 use embassy_time::{Duration, Timer};
 use esp_hal::clock::CpuClock;
+use esp_hal::gpio::{Input, InputConfig, Pull};
 use esp_hal::rng::Rng;
 use esp_hal::timer::timg::TimerGroup;
 use esp_radio::wifi::{
@@ -77,6 +78,9 @@ const TV_IP: &str = env!("TV_IP");
 const BSSID: &str = env!("WIFI_BSSID");
 /// 只连这个信道（`wifi.toml` 里的 `channel`，2.4G 是 1~13）。同样是绕开 band steering 用的。
 const CHANNEL: &str = env!("WIFI_CHANNEL");
+/// 播放中多久存一次进度（秒，`wifi.toml` 里的 `checkpoint_secs`）。不写就用默认的五分钟。
+/// 存得越勤，断电丢的越少，flash 写得越多。
+const CHECKPOINT_SECS: &str = env!("CHECKPOINT_SECS");
 
 /// TCP 收发缓冲。1500 是一个以太网帧，再大对我们这点数据没有意义。
 const TCP_BUF: usize = 1536;
@@ -291,6 +295,7 @@ async fn main(spawner: Spawner) -> ! {
             AppConfig {
                 fixed_ip: if TV_IP.is_empty() { None } else { Some(TV_IP) },
                 fixed_device: if TV_URL.is_empty() { None } else { Some(TV_URL) },
+                checkpoint_ms: 检查点间隔毫秒(),
                 ..AppConfig::default()
             },
         )
@@ -298,6 +303,17 @@ async fn main(spawner: Spawner) -> ! {
     // App 的 future 挺大（里面有 8KB 的设备描述缓冲之类），
     // 放进任务池（.bss）而不是主任务的栈上
     spawner.spawn(cast_task(app).unwrap());
+
+    // BOOT 键就是 GPIO0。运行中按一下 → 换一部。
+    //
+    // 只能运行中读：GPIO0 是启动模式选择脚，上电那一刻被拉低会进 ROM 下载模式，
+    // 「按住 BOOT 再上电」根本跑不到这里。开发板上已经有上拉电阻，再开内部上拉
+    // 保险一点。
+    let boot键 = Input::new(
+        peripherals.GPIO0,
+        InputConfig::default().with_pull(Pull::Up),
+    );
+    spawner.spawn(boot键_task(boot键).unwrap());
 
     // 主任务没别的事了。留一个心跳，串口上能一眼看出板子还活着
     loop {
@@ -373,6 +389,35 @@ fn parse_bssid(text: &str) -> Option<[u8; 6]> {
 }
 
 /// 投屏主循环。永远不返回。
+/// 等 BOOT 键。按下就置一个标志，投屏任务轮询它。
+///
+/// 为什么不直接通知投屏任务（比如 `select` 同时等按键和播放）：被丢弃的那个
+/// future 里可能正好有半截 flash 写入。所以这边只管置标志，那边自己找合适的
+/// 时候看一眼。
+/// `wifi.toml` 里配了 `checkpoint_secs` 就用它，没配或者写错了就用默认值。
+fn 检查点间隔毫秒() -> u32 {
+    match CHECKPOINT_SECS.parse::<u32>() {
+        Ok(秒) => {
+            info!("每 {秒} 秒存一次播放进度（wifi.toml 里配的）");
+            秒.saturating_mul(1000)
+        }
+        Err(_) => AppConfig::default().checkpoint_ms,
+    }
+}
+
+#[embassy_executor::task]
+async fn boot键_task(mut 键: Input<'static>) {
+    loop {
+        键.wait_for_falling_edge().await;
+        info!("按了 BOOT：换一部");
+        xi_cast::net::按了换台键();
+        // 等松开、再稍等一下。按键抖动会在一次按下里产生好几个下降沿 ——
+        // 标志多置几次没关系，这里只是免得日志刷屏
+        键.wait_for_high().await;
+        Timer::after(Duration::from_millis(50)).await;
+    }
+}
+
 #[embassy_executor::task]
 async fn cast_task(app: &'static mut App<EmbassyNet, storage::CatalogFlash>) {
     app.run().await

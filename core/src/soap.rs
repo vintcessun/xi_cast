@@ -140,6 +140,15 @@ pub fn parse_position(xml: &str) -> Option<u32> {
     (秒 > 0).then_some(秒)
 }
 
+/// 电视是不是明确说了「不支持报位置」（`RelTime` 是 `NOT_IMPLEMENTED`）。
+///
+/// 和 [`parse_position`] 返回 `None` 的另一种情况（还在缓冲，报的是 `0:00:00`）
+/// 要分开：后者下次就有了，前者永远不会有 —— 只有前者才值得打一条警告。
+pub fn position_not_implemented(xml: &str) -> bool {
+    upnp::element_text(xml, "RelTime")
+        .is_some_and(|t| t.trim().eq_ignore_ascii_case("NOT_IMPLEMENTED"))
+}
+
 /// 认 `H:MM:SS`、`HH:MM:SS` 和 `MM:SS` 三种写法，带小数的秒也认。
 fn parse_hms(text: &str) -> Option<u32> {
     let mut 份 = [0u32; 3];
@@ -292,6 +301,11 @@ mod 时间格式 {
             "还在缓冲，不是真的在开头"
         );
         assert_eq!(parse_position(&包("NOT_IMPLEMENTED")), None);
+        assert!(position_not_implemented(&包("NOT_IMPLEMENTED")));
+        assert!(
+            !position_not_implemented(&包("0:00:00")),
+            "还在缓冲不等于不支持，下次就有了"
+        );
         assert_eq!(parse_position(&包("")), None);
         assert_eq!(parse_position("<s:Envelope></s:Envelope>"), None);
     }

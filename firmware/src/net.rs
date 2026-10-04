@@ -14,6 +14,7 @@
 
 use core::net::Ipv4Addr;
 use core::str::FromStr;
+use core::sync::atomic::{AtomicBool, Ordering};
 
 use embassy_net::dns::DnsQueryType;
 use embassy_net::tcp::{ConnectError, TcpSocket};
@@ -25,6 +26,17 @@ use esp_hal::rng::Rng;
 use log::{debug, warn};
 use xi_cast_core::net::Net;
 use xi_cast_core::ssdp;
+
+/// BOOT 键按过没有。按键任务置位，[`Net::skip_requested`] 读到就清。
+///
+/// 一个原子标志，而不是一条消息队列：一次按键只该换一部，按键抖动时多置几次
+/// 同一个标志也没关系 —— 读的时候才清。
+static 换台键: AtomicBool = AtomicBool::new(false);
+
+/// 按键任务调这个。
+pub fn 按了换台键() {
+    换台键.store(true, Ordering::Release);
+}
 
 /// 单次收发的超时。
 ///
@@ -255,6 +267,10 @@ impl Net for EmbassyNet {
     ) -> Result<Self::Conn<'_>, Self::Error> {
         // 碰运气试端口：快，而且失败不吵
         self.建连接(host, port, CONNECT_TIMEOUT, true).await
+    }
+
+    fn skip_requested(&mut self) -> bool {
+        换台键.swap(false, Ordering::AcqRel)
     }
 
     async fn ssdp_send(

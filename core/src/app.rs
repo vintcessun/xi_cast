@@ -1,15 +1,15 @@
 //! 整机逻辑：开机 → 找电视 → 更新节目 → 一集接一集地投。
 //!
 //! 这里没有一行代码知道自己跑在 ESP32 上还是电脑上 —— 网络走
-//! [`crate::net::Net`]，存储走 [`embedded_storage`] 的标准 trait。
-//! 所以 `sim/tests/` 里那条端到端测试跑的就是上板要跑的这一份。
+//! [`crate::net::Net`]，存储走 [`embedded_storage_async`] 的标准 trait。
+//! 所以 `sim/tests/` 里那些端到端测试跑的就是上板要跑的这一份。
 //!
 //! # 开机流程
 //!
 //! ```text
 //!   上电
 //!    │
-//!    ├─ 打开 flash 目录（扫一遍日志，几十毫秒）
+//!    ├─ 打开 flash 目录（扫一遍，几十毫秒；数据坏了修不好就整个擦掉重来）
 //!    │    └─ 有节目吗？
 //!    │         ├─ 有 → 直接往下走，先投上再说
 //!    │         └─ 没有（第一次开机）→ 先拉几页节目
@@ -19,21 +19,44 @@
 //!    │    └─ 不在 → SSDP 扫描
 //!    │
 //!    ├─ 电视没开机 → 隔一阵子顺手更新一次节目表，再回来接着找
-//!    │              （见 [`App::idle_update`]）
+//!    │              （见 [`App::idle_update`]）。这时候按 BOOT 就清掉进度
 //!    │
-//!    └─ 循环：随机挑一部戏 → 逐集投 → 播完换下一集
+//!    └─ 循环：
+//!         ├─ flash 里有进度 → 接着那一集，开播之后 Seek 到那一秒
+//!         ├─ 没有 → 随机挑一部
+//!         ├─ 逐集投；每五分钟问电视播到哪儿了、存进 flash
+//!         ├─ 运行中按 BOOT → 清掉进度，马上随机换一部
 //!         └─ 空隙里顺手做增量更新 / 往回补历史节目
 //! ```
 //!
 //! 「记住上次那台电视」是开机速度的关键：SSDP 扫描要好几秒，
 //! 而直接问一台已知地址的设备只要几十毫秒。地址变了（换了 DHCP 租约）
 //! 就自动退回扫描，不用人管。
+//!
+//! # 一条规矩：flash 操作不能被中途丢弃
+//!
+//! 存储的方法全是 async 的，而**被取消的 flash 操作会留下半截写入**
+//! （sequential-storage 的 README 专门警告过）。这是以后改这份代码时最容易
+//! 不小心破坏的约束，所以写在这里：
+//!
+//! * 网络请求的总时限只包住网络收发，flash 写入永远在连接关掉**之后**；
+//! * BOOT 键是轮询一个标志（[`Net::skip_requested`]），**不用 `select`**
+//!   同时等按键和播放；
+//! * 需要「一边等一边看按键」的地方，用一秒一秒地睡（`App::等着`），
+//!   不用会被中途丢弃的组合 future。
+//!
+//! # 没人值守时不会静悄悄地停下来
+//!
+//! 每一处等待都有上界：单播搜索、组播扫描最多看那么多个包；HTTP 每个请求有
+//! 总时限；一集最多播三小时（暂停不算）；电视报过位置之后又不动了，三次检查
+//! 就判卡死。拿不到播放地址时，网络的问题等一会儿重试**同一集**，页面真坏了
+//! 才跳过 —— 停电恢复时外网比局域网通得晚，往前跳会把续播点冲掉。
 
 use heapless::{String, Vec};
 
 use crate::net::{self, Net};
 use crate::soap::{self, TransportState};
-use crate::store::{self, Catalog, Episode, Series};
+use crate::store::{self, Catalog, Episode, Progress, Series};
 use crate::upnp::{self, Renderer};
 use crate::url;
 use crate::xmtv::{self, Item, VIDEO_URL_LEN};
@@ -63,6 +86,54 @@ const 单播搜索最多看几个包: usize = 16;
 /// 组播扫描一轮最多看这么多个包。比单播宽得多：四种搜索目标 × 每台设备
 /// 回好几次，正常就会有几十个应答。理由同上。
 const 扫描每轮最多看几个包: usize = 64;
+
+/// 播放位置连着几次检查都没往前走（电视又说在播），就当它卡死了。
+/// 按五分钟检查一次算，是一刻钟。
+const 位置不动几次算卡死: u32 = 3;
+
+/// 拿不到播放地址时，同一集最多隔多久再试一次（从 `retry_ms` 开始翻倍）。
+const 解析重试最长间隔毫秒: u32 = 60_000;
+
+/// 连着几集都是「页面完整、但里面没有视频」，就怀疑是上游出了问题（比如 WAF
+/// 回了一个 200 的验证页），而不是这几集真的坏了。
+const 连续没视频几集算上游出问题: u32 = 3;
+
+/// 怀疑上游出问题时，同一集最多重试多久。过了这么久还是没视频，那就是这几集
+/// 真的坏了，放过它往下走 —— 不然一部真坏掉的戏会让板子卡在这一集上一辈子。
+const 上游出问题最多等毫秒: u32 = 30 * 60 * 1000;
+
+/// 拿视频地址失败的两种情况。**处理方式正好相反**，所以必须分开。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum 解析失败 {
+    /// 页面完整拿到了（或者 404），里面确实没有视频 —— 这一集坏了，跳过它
+    没有视频,
+    /// 网络不通、超时、被 WAF 拦了、服务器出错 —— 等一会儿再试**同一集**。
+    ///
+    /// 这时候绝不能往前跳：外网断着的时候哪一集都解析不了，往前跳只会把续播点
+    /// 毁掉。停电恢复正是这种时候 —— 路由器拨号上网比局域网慢一两分钟。
+    暂时不行,
+}
+
+/// 问电视播放位置的结果。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum 位置 {
+    /// 播到第几秒
+    秒(u32),
+    /// 这次问不出来（还在缓冲，报的是 `0:00:00`），下次可能就有了
+    暂时没有,
+    /// 这台电视不支持（回 `NOT_IMPLEMENTED`，或者干脆拒绝这个动作）
+    不支持,
+}
+
+/// 一集播完之后的三种结局。
+enum 这一集的结局 {
+    /// 正常结束。`真的播过` 为 false 表示设备收下了地址，却从头到尾没进入播放状态
+    播完了 { 真的播过: bool },
+    /// 查状态连着失败，多半是电视关了
+    设备没了,
+    /// 有人按了 BOOT
+    用户要换一部,
+}
 
 /// 指定了 IP 但它不应答单播搜索时，依次试这几个地址。
 ///
@@ -107,6 +178,12 @@ pub struct Config {
     pub scan_ms: u32,
     /// 没找到设备时隔多久重试。
     pub retry_ms: u32,
+    /// 播放中多久问一次电视播到哪儿了、存进 flash。0 表示不存（每次开机都随机）。
+    ///
+    /// 掉电是没法预告的 —— 板子上没有后备电源，没有「掉电那一刻再存一次」这种事。
+    /// 所以断电续播只能靠边播边存：存得越勤丢得越少，flash 写得越狠。五分钟一次的
+    /// 代价是最多少看五分钟；一条记录十几个字节，状态区四天左右才回收一页。
+    pub checkpoint_ms: u32,
     /// 一集最多等多久（毫秒，只累计**没在暂停**的时间）。0 表示不限。
     ///
     /// 防的是电视那边的 DLNA 应用卡死：状态一直报 `PLAYING`（或者一直卡在
@@ -130,7 +207,7 @@ pub struct Config {
     ///
     /// 为什么要节流：一轮 =「找一遍电视（找不到）+ 等 [`Self::retry_ms`]」。
     /// 板子上实测电视关着时一轮约 30 秒 —— 单播 M-SEARCH 等不到回应要 3 秒，
-    /// 再挨个试 [`WELL_KNOWN_DESC`] 里那 8 个端口、每个 3 秒建连接超时共 24 秒，
+    /// 再挨个试 `WELL_KNOWN_DESC` 里那 8 个端口、每个 3 秒建连接超时共 24 秒，
     /// 最后等 3 秒。所以 30 轮大约是一刻钟问一次上游；上游一天才多一条节目，
     /// 够勤快了。
     ///
@@ -170,6 +247,7 @@ impl Default for Config {
             search_rounds: 3,
             scan_ms: 2500,
             retry_ms: 3000,
+            checkpoint_ms: 5 * 60 * 1000,
             episode_max_ms: 3 * 60 * 60 * 1000,
             poll_ms: 2000,
             first_pages: 5,
@@ -192,6 +270,8 @@ pub struct App<N, F: embedded_storage_async::nor_flash::NorFlash> {
     /// 补历史时额外要跳过多少条（见 [`Self::backfill_step`]）。
     /// 只存在内存里：重启之后从头算一遍就好，不值得占 flash。
     backfill_extra: u32,
+    /// 这台电视不支持查播放位置。只为了「那条警告只说一次」。
+    位置问不出来: bool,
 }
 
 impl<N, F> App<N, F>
@@ -206,6 +286,7 @@ where
             cfg,
             page: Vec::new(),
             backfill_extra: 0,
+            位置问不出来: false,
         }
     }
 
@@ -624,7 +705,12 @@ where
     /// 以前会把直链缓存进 flash，现在不缓存了：挑戏是随机的，同一集被再次挑中的
     /// 概率很低，缓存几乎从不命中；而分享页读到第 6KB 就断开，重新解析的代价很小。
     /// 省掉一种记录类型，存储就简单一截。
-    pub async fn resolve(&mut self, episode: &Episode) -> Option<String<VIDEO_URL_LEN>> {
+    ///
+    /// 失败分两种，调用方的处理正好相反，见 [`解析失败`]。
+    pub async fn resolve(
+        &mut self,
+        episode: &Episode,
+    ) -> Result<String<VIDEO_URL_LEN>, 解析失败> {
         let path = episode.share_path();
         let target = url::HttpUrl {
             host: xmtv::SHARE_HOST,
@@ -632,22 +718,35 @@ where
             path: &path,
             tls: false,
         };
-        let mut conn = self.net.connect(xmtv::SHARE_HOST, 80).await.ok()?;
-
+        let Ok(mut conn) = self.net.connect(xmtv::SHARE_HOST, 80).await else {
+            return Err(解析失败::暂时不行);
+        };
         let mut scanner = xmtv::SourceScanner::new();
         // 找到就返回 false 断开：整页 43KB，要的东西在第 5712 字节
-        let status = net::get(&mut conn, &target, &mut |part| !scanner.feed(part))
-            .await
-            .ok()?;
+        let status = net::get(&mut conn, &target, &mut |part| !scanner.feed(part)).await;
         drop(conn);
+        // 连接断了、超时、超过总时限：都是网络的事，不是这一集的事
+        let status = status.map_err(|_| 解析失败::暂时不行)?;
 
-        if status == 418 {
-            // CDN 的 WAF 拦的。User-Agent 不像浏览器就是这个下场
-            trace_warn!("分享页被 WAF 拦了（HTTP 418）");
-            return None;
+        match status {
+            200..=299 => {}
+            404 => {
+                trace_warn!("分享页不存在（HTTP 404）");
+                return Err(解析失败::没有视频);
+            }
+            418 => {
+                // CDN 的 WAF 拦的。User-Agent 不像浏览器就是这个下场，也可能是 WAF 一时抽风
+                trace_warn!("分享页被 WAF 拦了（HTTP 418）");
+                return Err(解析失败::暂时不行);
+            }
+            _ => {
+                trace_warn!("分享页返回 HTTP {}", status);
+                return Err(解析失败::暂时不行);
+            }
         }
-        let url = scanner.url()?;
-        String::try_from(url).ok()
+        // 2xx，整页都扫完了还没找到：这一集的页面里确实没有视频
+        let url = scanner.url().ok_or(解析失败::没有视频)?;
+        String::try_from(url).map_err(|_| 解析失败::没有视频)
     }
 
     // ------------------------------------------------------------ 投屏
@@ -697,6 +796,71 @@ where
             return Err(net::Error::Status(status));
         }
         soap::parse_transport_state(text).ok_or(net::Error::Protocol)
+    }
+
+    /// 问电视「这一集播到第几秒了」。
+    ///
+    /// 为什么问电视而不是自己数：有人可能拿遥控器拖过进度条。存下来的进度要跟着
+    /// 电视上真实的位置走，不然断电重来之后会跳到一个没人看过的地方。
+    pub async fn position(&mut self, r: &Renderer) -> Result<位置, net::Error> {
+        let target = r.control.as_url();
+        let mut body = [0u8; 512];
+        let n = soap::get_position_info(&mut body, &r.service_type)
+            .map_err(|_| net::Error::TooLarge)?;
+
+        let mut out = [0u8; SOAP_BUF];
+        let Self { net: netif, .. } = self;
+        let mut conn = netif
+            .connect(target.host, target.port)
+            .await
+            .map_err(|_| net::Error::Connect)?;
+        let (status, response) = net::soap_call(
+            &mut conn,
+            &target,
+            &r.service_type,
+            "GetPositionInfo",
+            &body[..n],
+            &mut out,
+        )
+        .await?;
+        drop(conn);
+
+        let text = core::str::from_utf8(response).map_err(|_| net::Error::Protocol)?;
+        if !(200..300).contains(&status) {
+            // 401 = 没有这个动作，602 = 可选动作没实现：这台电视就是不支持。
+            // 别的错误码是这一次出了问题，下次再问
+            return match soap::parse_fault_code(text) {
+                Some(401 | 602) => Ok(位置::不支持),
+                _ => Err(net::Error::Status(status)),
+            };
+        }
+        Ok(match soap::parse_position(text) {
+            Some(秒) => 位置::秒(秒),
+            None if soap::position_not_implemented(text) => 位置::不支持,
+            None => 位置::暂时没有,
+        })
+    }
+
+    /// 跳到这一集的第几秒。失败只记日志：从这一集开头播也能看，不值得为此中断。
+    pub async fn seek_to(&mut self, r: &Renderer, 秒: u32) -> bool {
+        let target = r.control.as_url();
+        let mut body = [0u8; 512];
+        let Ok(n) = soap::seek(&mut body, &r.service_type, 秒) else {
+            return false;
+        };
+        match self
+            .soap(&target, &r.service_type, "Seek", &body[..n])
+            .await
+        {
+            Ok(()) => {
+                trace_info!("接上了：跳到第 {} 秒", 秒);
+                true
+            }
+            Err(e) => {
+                trace_warn!("跳到第 {} 秒失败（{}），就从这一集开头播", 秒, e.as_str());
+                false
+            }
+        }
     }
 
     async fn soap(
@@ -754,12 +918,21 @@ where
         }
     }
 
-    /// 播完一集要么是设备说停了，要么是问不动了。
+    /// 等这一集播完。期间顺手做三件事：
     ///
-    /// 返回 `None` 表示设备失联（该重新找设备了）；
-    /// `Some(true)` 表示这一集真的播过（中途见到过 PLAYING）；
-    /// `Some(false)` 表示设备从头到尾没进入播放状态 —— 多半是它下载不了那个地址。
-    async fn wait_until_finished(&mut self, r: &Renderer) -> Option<bool> {
+    /// * 要是接着上次播的，第一次看到 PLAYING 时 Seek 到上次那一秒。**必须等到
+    ///   PLAYING**：不少电视在缓冲（TRANSITIONING）时直接拒绝 Seek（UPnP 错误 701）；
+    /// * 每隔 [`Config::checkpoint_ms`] 问一次电视播到哪儿了，存进 flash；
+    /// * 盯着有没有卡死（见下面的「卡死检测」）。
+    ///
+    /// BOOT 键是**轮询**的，不能用 `select` 同时等「按键」和「这一集」：被丢弃的
+    /// 那个 future 里可能正好有半截 flash 写入（见模块文档里的那条规矩）。
+    async fn wait_until_finished(
+        &mut self,
+        r: &Renderer,
+        episode_id: u32,
+        mut 要跳到: u32,
+    ) -> 这一集的结局 {
         // 刚发完 Play，设备常常还在 TRANSITIONING 甚至 STOPPED（还没开始加载），
         // 所以给一小段宽限期，别一上来就以为播完了
         let mut 宽限 = 5u32;
@@ -768,22 +941,35 @@ where
         // 没有时钟，按轮询次数 × 间隔估算。每轮实际还要加上一次 SOAP 的耗时，
         // 所以估出来的偏少 —— 对一个安全上限来说，偏少只是让它晚一点生效
         let mut 没暂停的累计毫秒 = 0u32;
+        let mut 距上次存进度 = 0u32;
+        // 卡死检测只在这一集**报过一次有效位置之后**才生效。电视根本不报位置的话，
+        // 位置永远「问不出来」，要是那也算卡死，每一集都会在第三次检查时被切掉 ——
+        // 那种电视只能靠上面的时长上限兜底。开头缓冲时报 0:00:00 也因此不会误判
+        let mut 上次位置: Option<u32> = None;
+        let mut 位置不动 = 0u32;
 
         loop {
             self.net.sleep_ms(self.cfg.poll_ms).await;
+            if self.net.skip_requested() {
+                return 这一集的结局::用户要换一部;
+            }
 
             match self.transport_state(r).await {
                 Ok(state) => {
                     连续失败 = 0;
                     if state == TransportState::Playing {
                         真的播过 = true;
+                        if 要跳到 > 0 {
+                            self.seek_to(r, 要跳到).await;
+                            要跳到 = 0;
+                        }
                     }
                     if state.is_finished() {
                         if 宽限 > 0 {
                             宽限 -= 1;
                             continue;
                         }
-                        return Some(真的播过);
+                        return 这一集的结局::播完了 { 真的播过 };
                     }
                     宽限 = 0;
 
@@ -796,7 +982,39 @@ where
                                 "这一集已经播了 {} 分钟还没完，电视多半卡住了，换下一集",
                                 没暂停的累计毫秒 / 60_000
                             );
-                            return Some(真的播过);
+                            return 这一集的结局::播完了 { 真的播过 };
+                        }
+                    }
+
+                    if self.cfg.checkpoint_ms > 0 {
+                        距上次存进度 = 距上次存进度.saturating_add(self.cfg.poll_ms);
+                        if 距上次存进度 >= self.cfg.checkpoint_ms {
+                            距上次存进度 = 0;
+                            let 现在 = self.问播放位置(r).await;
+                            if let Some(秒) = 现在 {
+                                // 存的是**电视报的位置**：有人拖过进度条的话，跟着电视走
+                                self.记进度(episode_id, 秒).await;
+                            }
+                            if state == TransportState::Playing && 上次位置.is_some() {
+                                if 现在.is_none() || 现在 == 上次位置 {
+                                    位置不动 += 1;
+                                } else {
+                                    位置不动 = 0;
+                                }
+                                if 位置不动 >= 位置不动几次算卡死 {
+                                    trace_warn!(
+                                        "电视说在播，但连着 {} 次检查播放位置都没往前走，多半卡住了，换下一集",
+                                        位置不动
+                                    );
+                                    return 这一集的结局::播完了 { 真的播过 };
+                                }
+                            } else if state != TransportState::Playing {
+                                // 暂停着不动是正常的
+                                位置不动 = 0;
+                            }
+                            if 现在.is_some() {
+                                上次位置 = 现在;
+                            }
                         }
                     }
                 }
@@ -805,7 +1023,7 @@ where
                     trace_warn!("查状态失败（第 {} 次）: {}", 连续失败, e.as_str());
                     // 电视被关掉、拔网线、换 IP，都长这样
                     if 连续失败 >= 5 {
-                        return None;
+                        return 这一集的结局::设备没了;
                     }
                 }
             }
@@ -815,6 +1033,103 @@ where
                 let _ = self.backfill_step().await;
             }
         }
+    }
+
+    /// 问电视播到第几秒，答不上来就是 `None`。
+    async fn 问播放位置(&mut self, r: &Renderer) -> Option<u32> {
+        match self.position(r).await {
+            Ok(位置::秒(秒)) => Some(秒),
+            Ok(位置::暂时没有) => None,
+            Ok(位置::不支持) => {
+                if !self.位置问不出来 {
+                    self.位置问不出来 = true;
+                    trace_warn!(
+                        "这台电视不支持查播放位置（GetPositionInfo），断电续播只能从上次那一集的开头开始（这条只说一次）"
+                    );
+                }
+                None
+            }
+            Err(e) => {
+                trace_debug!("问播放位置失败: {}", e.as_str());
+                None
+            }
+        }
+    }
+
+    /// 写进度。失败只记日志 —— 存进度绝不能打断播放。
+    async fn 记进度(&mut self, episode_id: u32, 秒: u32) {
+        if self.cfg.checkpoint_ms == 0 {
+            return;
+        }
+        if let Err(e) = self.catalog.save_progress(episode_id, 秒).await {
+            Self::检查存储(&e);
+            trace_warn!("存进度失败（不影响播放）: {}", e.as_str());
+        }
+    }
+
+    /// 清掉进度：下一部随机挑。
+    async fn 清进度(&mut self) {
+        if let Err(e) = self.catalog.clear_progress().await {
+            Self::检查存储(&e);
+            trace_warn!("清进度失败: {}", e.as_str());
+        }
+    }
+
+    /// 把存下来的进度还原成「哪部戏、从第几集、第几秒开始」。
+    ///
+    /// 还原不了就是 `None`，调用方退回随机挑。这种降级是**必然正确**的：要播一集
+    /// 得有它的分享页地址，而那只存在节目表里 —— 节目表里没有这一集，就是真的播不了。
+    async fn 还原进度(&mut self, p: Progress) -> Option<(Series, usize, u32)> {
+        let title = match self.catalog.title_of(p.episode_id).await {
+            Ok(Some(title)) => title,
+            Ok(None) => {
+                trace_info!("上次播的那一集已经不在节目表里了，改随机挑一部");
+                return None;
+            }
+            Err(e) => {
+                Self::检查存储(&e);
+                trace_warn!("读进度时 flash 出错: {}", e.as_str());
+                return None;
+            }
+        };
+        let series = match self.catalog.series_by_title(&title).await {
+            Ok(Some(series)) => series,
+            Ok(None) => return None,
+            Err(e) => {
+                Self::检查存储(&e);
+                trace_warn!("读进度时 flash 出错: {}", e.as_str());
+                return None;
+            }
+        };
+        // 那一集要是因为超过集数上限没被收进来，就从这部戏的第一集开始
+        let (第几集, 第几秒) = match series.episodes.iter().position(|e| e.id == p.episode_id) {
+            Some(i) => (i, p.位置秒),
+            None => (0, 0),
+        };
+        trace_info!(
+            "接着上次：《{}》第 {} 集，从第 {} 秒开始",
+            series.title.as_str(),
+            第几集 + 1,
+            第几秒
+        );
+        Some((series, 第几集, 第几秒))
+    }
+
+    /// 睡一会儿，每秒看一眼 BOOT 键。返回 `true` 表示等的时候有人按了。
+    ///
+    /// 不用 `select` 同时等「时间到」和「按键」：被丢弃的那个 future 里可能正好有
+    /// 半截 flash 写入。一秒一秒地睡是最笨也最稳的办法。
+    async fn 等着(&mut self, 毫秒: u32) -> bool {
+        let mut 还剩 = 毫秒;
+        while 还剩 > 0 {
+            let 这次 = 还剩.min(1000);
+            self.net.sleep_ms(这次).await;
+            还剩 -= 这次;
+            if self.net.skip_requested() {
+                return true;
+            }
+        }
+        false
     }
 
     /// 电视没开机时，别干等着 —— 把找电视的间隙用来更新节目表。
@@ -874,6 +1189,12 @@ where
 
         loop {
             let Some(renderer) = self.find_renderer().await else {
+                if self.net.skip_requested() {
+                    // 电视关着的时候按了 BOOT：这会儿什么都没在播。按键的意思是
+                    // 「换一部」，不能攒着 —— 清掉进度，等电视开了随机挑一部
+                    trace_info!("电视还没开就按了 BOOT：清掉上次的进度，找到电视后随机挑一部");
+                    self.清进度().await;
+                }
                 self.idle_update(空等轮数).await;
                 空等轮数 = 空等轮数.wrapping_add(1);
                 trace_warn!("没找到电视，{} 毫秒后再找", self.cfg.retry_ms);
@@ -894,6 +1215,17 @@ where
     }
 
     /// 一部接一部地放，直到和设备失联。返回 `false` 表示设备没了。
+    ///
+    /// 每次进来（开机、或者电视失联后重新找到）都先看 flash 里有没有进度：有就接着
+    /// 那一集、那一秒播，没有才随机挑。
+    ///
+    /// # 进度什么时候写、什么时候不写
+    ///
+    /// * **投屏成功之后**才写这一集的进度，之后每隔一段时间按电视报的位置更新；
+    /// * 拿不到播放地址、投屏失败，都**不动**存档 —— 这正是停电恢复时最容易出的事：
+    ///   局域网先通、外网后通，要是解析失败就往前跳并写进度，存档就被冲掉了；
+    /// * 一部戏放完、或者按了 BOOT，清掉进度（下一部随机）。不清的话，这时候断电
+    ///   会重放上一部最后一集的结尾。
     async fn play_forever(&mut self, r: &Renderer) -> bool {
         /// 连着这么多集都投不出去，就当设备没了，回去重新找。
         ///
@@ -905,12 +1237,27 @@ where
         let mut 连续失败 = 0u32;
         // 连着几集「投出去了但设备根本没播起来」，就提示一次
         let mut 没真播过 = 0u32;
+        let mut 连续没视频 = 0u32;
+        let mut 退避 = self.cfg.retry_ms;
+        let mut 上游重试累计 = 0u32;
+
+        let mut 接着上次 = self.catalog.summary().progress;
 
         loop {
-            let Some(series) = self.pick().await else {
-                trace_warn!("挑不出戏（目录是空的？）");
-                self.net.sleep_ms(self.cfg.retry_ms).await;
-                return true;
+            let 还原 = match 接着上次.take() {
+                Some(p) => self.还原进度(p).await,
+                None => None,
+            };
+            let (series, 从第几集, mut 从第几秒) = match 还原 {
+                Some(x) => x,
+                None => {
+                    let Some(series) = self.pick().await else {
+                        trace_warn!("挑不出戏（目录是空的？）");
+                        self.net.sleep_ms(self.cfg.retry_ms).await;
+                        return true;
+                    };
+                    (series, 0, 0)
+                }
             };
             trace_info!(
                 "这部放《{}》，一共 {} 集",
@@ -918,44 +1265,93 @@ where
                 series.episodes.len()
             );
 
-            for (index, episode) in series.episodes.iter().enumerate() {
+            let mut index = 从第几集;
+            while index < series.episodes.len() {
+                let episode = series.episodes[index];
+
+                // ---------------- 拿播放地址 ----------------
                 let video = if self.cfg.cast_share_page {
                     // 兜底：直接把分享页地址丢给设备（上位机项目就是这么干的）
                     let mut u = String::<VIDEO_URL_LEN>::new();
                     let _ = u.push_str("http://");
                     let _ = u.push_str(xmtv::SHARE_HOST);
                     let _ = u.push_str(&episode.share_path());
-                    Some(u)
+                    u
                 } else {
-                    self.resolve(episode).await
+                    match self.resolve(&episode).await {
+                        Ok(video) => {
+                            连续没视频 = 0;
+                            上游重试累计 = 0;
+                            退避 = self.cfg.retry_ms;
+                            video
+                        }
+                        Err(why) => {
+                            if why == 解析失败::没有视频 {
+                                连续没视频 += 1;
+                                let 怀疑上游 =
+                                    连续没视频 >= 连续没视频几集算上游出问题;
+                                if !怀疑上游 || 上游重试累计 >= 上游出问题最多等毫秒
+                                {
+                                    // 这一集真坏了：跳过。等了很久还是这样也算真坏了
+                                    trace_warn!("第 {} 集的页面里没有视频地址，跳过", index + 1);
+                                    if 怀疑上游 {
+                                        连续没视频 = 0;
+                                        上游重试累计 = 0;
+                                    }
+                                    index += 1;
+                                    从第几秒 = 0;
+                                    continue;
+                                }
+                                // 连着好几集都这样，多半是上游出了问题：下面等一会儿再试
+                                上游重试累计 = 上游重试累计.saturating_add(退避);
+                            }
+                            // 等一会儿再试**同一集**，绝不往前跳（理由见 `解析失败::暂时不行`）
+                            trace_warn!(
+                                "第 {} 集暂时拿不到播放地址，{} 秒后再试这一集",
+                                index + 1,
+                                退避 / 1000
+                            );
+                            if self.等着(退避).await {
+                                trace_info!("按了 BOOT，换一部");
+                                break;
+                            }
+                            退避 = 退避.saturating_mul(2).min(解析重试最长间隔毫秒);
+                            continue;
+                        }
+                    }
                 };
 
-                let Some(video) = video else {
-                    // 分享页打不开（xmtv 挂了 / 被 WAF 拦了 / 断网）。
-                    // 这里必须歇一下：不歇的话会以最快速度把整部戏的每一集
-                    // 都试一遍，把自己和对方都拖垮
-                    trace_warn!("第 {} 集拿不到播放地址，跳过", index + 1);
-                    self.net.sleep_ms(self.cfg.retry_ms).await;
-                    continue;
-                };
-
+                // ---------------- 投出去 ----------------
                 trace_info!("投第 {} 集: {}", index + 1, video.as_str());
                 if let Err(e) = self.cast(r, &video, &series.title).await {
                     连续失败 += 1;
                     trace_warn!("投屏失败（连续第 {} 次）: {}", 连续失败, e.as_str());
                     if 连续失败 >= 连续失败上限 {
-                        return false; // 多半是电视关了，回去重新找
+                        // 多半是电视关了，回去重新找。存档没动，找到后接着这一集
+                        return false;
                     }
-                    // 偶尔一次可能只是设备忙，歇一下再试下一集
+                    // 偶尔一次可能只是设备忙，歇一下再试下一集。这里必须往前走：
+                    // 要是一直重试这一集，一个被电视拒收的地址会把续播点永远钉死在这儿
                     self.net.sleep_ms(self.cfg.retry_ms).await;
+                    index += 1;
+                    从第几秒 = 0;
                     continue;
                 }
                 连续失败 = 0;
+                // 投出去了才记进度
+                self.记进度(episode.id, 从第几秒).await;
 
-                match self.wait_until_finished(r).await {
-                    None => return false,
-                    Some(true) => 没真播过 = 0,
-                    Some(false) => {
+                // ---------------- 等它播完 ----------------
+                match self.wait_until_finished(r, episode.id, 从第几秒).await {
+                    这一集的结局::设备没了 => return false,
+                    这一集的结局::用户要换一部 => {
+                        trace_info!("按了 BOOT，换一部");
+                        break;
+                    }
+                    这一集的结局::播完了 { 真的播过: true } => 没真播过 = 0,
+                    这一集的结局::播完了 {
+                        真的播过: false
+                    } => {
                         // 设备收下了地址、也没报错，但从头到尾没进入 PLAYING。
                         // 最可能的原因是它下载不了那个 https 的 mp4
                         // （便宜盒子不少不支持 TLS）。这条日志是没有开发板、
@@ -963,16 +1359,19 @@ where
                         没真播过 += 1;
                         if 没真播过 >= 3 {
                             trace_warn!(
-                                "连着 {} 集都没真正播起来：设备收下了地址却没开始播。\
-                                 多半是它下载不了 https 的视频 —— 试试把配置里的 \
-                                 cast_share_page 打开，改投分享页地址",
+                                "连着 {} 集都没真正播起来：设备收下了地址却没开始播。多半是它下载不了 https 的视频 —— 试试把配置里的 cast_share_page 打开，改投分享页地址",
                                 没真播过
                             );
                             没真播过 = 0;
                         }
                     }
                 }
+                index += 1;
+                从第几秒 = 0;
             }
+
+            // 这部放完了，或者按了 BOOT：清掉进度，下一部随机挑
+            self.清进度().await;
         }
     }
 }
