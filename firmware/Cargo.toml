@@ -20,6 +20,14 @@ test = false
 # `espflash monitor` 直接显示，也不需要调试器。
 #
 # 所以下面所有依赖都**没有开 defmt 特性**，`build.rs` 里也不再链接 defmt.x。
+[features]
+# 只用来在真机上验证 panic 之后的复位和退避，**正式固件绝不打开**。
+# 打开之后开机路径上（拿到 IP 之前）连续故意 panic 三次，第四次放过去：
+# 第 1、2 次马上复位，第 3 次先等 60 秒再复位，第 4 次正常开机、拿到 IP 后
+# 计数器清零 —— 串口上能看得一清二楚。
+# 这条路在电脑上测不了：模拟器里 panic 就是测试失败。
+panic-test = []
+
 [dependencies]
 esp-hal = { version = "~1.1.0", features = ["esp32s3", "unstable"] }
 

@@ -102,7 +102,7 @@ pub fn open(
         return Err(Error::TooSmall);
     }
     log::info!(
-        "找到数据分区 {PARTITION_LABEL}：偏移 {偏移:#x}，大小 {长度} 字节          （状态区 {状态区大小} + 节目区 {}）",
+        "找到数据分区 {PARTITION_LABEL}：偏移 {偏移:#x}，大小 {长度} 字节（状态区 {状态区大小} + 节目区 {}）",
         长度 - 状态区大小
     );
 

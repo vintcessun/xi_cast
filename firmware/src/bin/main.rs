@@ -146,6 +146,20 @@ async fn main(spawner: Spawner) -> ! {
         catalog.summary().backfilled
     );
 
+    // 只在 `--features panic-test` 时编进来，正式固件里这几行不存在。
+    // 在开机路径上（拿到 IP、计数器清零之前）连续 panic 三次，第四次放过去。
+    // 一次就能在串口上看全：panic 后真的复位、计数器跨软复位保留、第三次起
+    // 先等 60 秒再复位、正常拿到 IP 之后计数器清零
+    #[cfg(feature = "panic-test")]
+    {
+        // SAFETY: 这时只有主任务在跑，panic 处理函数不会同时执行
+        let 已经 = unsafe { (&raw const 连续_PANIC).read() };
+        if 已经 < PANIC_退避门槛 {
+            panic!("测试：开机路径上故意 panic（之前已经连续 {} 次）", 已经);
+        }
+        info!("测试：已经连续 panic {已经} 次，这次放过去，看拿到 IP 后计数器会不会清零");
+    }
+
     // ---------------------------------------------------------------- ② WiFi
     if SSID.is_empty() {
         error!("没有配 WiFi：把 firmware/wifi.toml.example 复制成 wifi.toml 填好再编译");
@@ -518,5 +532,12 @@ fn panic(info: &core::panic::PanicInfo) -> ! {
     } else {
         esp_println::println!("第 {} 次 panic，马上复位", 次数);
     }
+
+    // 等串口把最后一批字发完再复位。esp-println 写的是 UART 的硬件 FIFO（128 字节），
+    // 它调的 ROM 刷新函数实测**并不等 FIFO 发空** —— 立刻复位的话，FIFO 里压着的
+    // 最多 128 字节就没了。上板实测过：不等的时候，panic 发生在哪一行、为什么，
+    // 整段被截掉，偏偏这是最需要看到的东西。
+    // 128 字节 × 10 位 ÷ 115200 波特 ≈ 11 毫秒，等 50 毫秒稳妥
+    esp_hal::delay::Delay::new().delay_millis(50);
     esp_hal::system::software_reset()
 }

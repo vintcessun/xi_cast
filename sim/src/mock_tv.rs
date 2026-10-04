@@ -120,9 +120,14 @@ impl MockTv {
 
         // 固定端口，这样设备描述地址每次都一样，可以直接写进板子的
         // `tv_url` 配置里。8200 是 DLNA 服务端的常用端口，被占了就随机挑一个
-        let http = match TcpListener::bind(("0.0.0.0", LAN_HTTP_PORT)).await {
+        // 只绑在局域网那张网卡上，**不要**绑 0.0.0.0。
+        //
+        // 绑在所有网卡上的话，本机上 127.x.x.x 也能连到它 —— 而测试里有好几条
+        // 用 127.0.0.2 当「这个 IP 上什么都没有」。联调时开着这台假电视再跑
+        // `cargo test`，那几条就会莫名其妙地失败（真踩过）
+        let http = match TcpListener::bind((iface, LAN_HTTP_PORT)).await {
             Ok(listener) => listener,
-            Err(_) => TcpListener::bind(("0.0.0.0", 0)).await?,
+            Err(_) => TcpListener::bind((iface, 0)).await?,
         };
 
         let sock = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;
@@ -345,6 +350,11 @@ async fn serve_http(
     let response = if head.starts_with("GET /desc.xml")
         || head.starts_with("GET /description.xml")
         || head.starts_with("GET /dmr.xml")
+        // MiniDLNA 的路径。固件「只问指定 IP」时，要是单播搜索没人应，会按一张
+        // 常见路径表挨个试，8200 端口试的就是它。在 Windows 上跑这台假电视时
+        // 正好要走这条路：系统自带的 SSDP 服务也占着 1900 端口，单播包会被它
+        // 截走，假电视根本收不到
+        || head.starts_with("GET /rootDesc.xml")
     {
         let xml = DESC_XML
             .replace("__NAME__", FRIENDLY_NAME)
