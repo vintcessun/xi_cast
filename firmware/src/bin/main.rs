@@ -423,7 +423,7 @@ fn 检查点间隔毫秒() -> u32 {
 async fn boot键_task(mut 键: Input<'static>) {
     loop {
         键.wait_for_falling_edge().await;
-        info!("按了 BOOT：换一部");
+        info!("BOOT 键按下");
         xi_cast::net::按了换台键();
         // 等松开、再稍等一下。按键抖动会在一次按下里产生好几个下降沿 ——
         // 标志多置几次没关系，这里只是免得日志刷屏
