@@ -19,7 +19,8 @@ use embassy_net::dns::DnsQueryType;
 use embassy_net::tcp::{ConnectError, TcpSocket};
 use embassy_net::udp::{PacketMetadata, UdpSocket};
 use embassy_net::{IpAddress, IpEndpoint, Stack};
-use embassy_time::{Duration, Instant, Timer, with_timeout};
+use embassy_time::{Duration, Instant, Timer, with_deadline, with_timeout};
+use embedded_io_async::{ErrorKind, ErrorType, Read, Write};
 use esp_hal::rng::Rng;
 use log::{debug, warn};
 use xi_cast_core::net::Net;
@@ -39,6 +40,83 @@ const IO_TIMEOUT: Duration = Duration::from_secs(10);
 /// 8 个常见端口，每个都等满 10 秒，一轮就是 90 秒 —— 也就是**开了电视之后
 /// 最多要等一分半才被发现**。3 秒够慢速链路重传两次，又把一轮压到半分钟内。
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// 一个请求从建连接到收完，总共最多多久。
+///
+/// [`IO_TIMEOUT`] 只管「一次读写」：对端只要每 9 秒滴一个字节，单次超时就
+/// 永远不会触发，这个请求能被拖一辈子。30 秒对正常请求绰绰有余（一页节目
+/// 约 20KB，分享页读到 6KB 就断开）。
+///
+/// 这里卡的只是网络收发。flash 写入永远在连接关掉之后才发生（见 core 里
+/// `fetch_page` 的注释），所以超时取消的 future 里不可能有半截 flash 写入。
+const 请求总时限: Duration = Duration::from_secs(30);
+
+/// 带总时限的 TCP 连接。
+///
+/// `TcpSocket::set_timeout` 管单次读写，这一层再加一个整体截止时刻。
+/// 对上层是透明的：core 只要求 `Read + Write`。
+pub struct Conn<'a> {
+    socket: TcpSocket<'a>,
+    截止: Instant,
+}
+
+/// 连接上的读写错误。
+#[derive(Debug)]
+pub enum ConnError {
+    /// 底层 TCP 报错（对端 reset、单次超时）
+    Tcp(embassy_net::tcp::Error),
+    /// 整个请求超过了 [`请求总时限`]
+    总时限,
+}
+
+impl core::fmt::Display for ConnError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            ConnError::Tcp(e) => write!(f, "TCP 出错: {e:?}"),
+            ConnError::总时限 => f.write_str("整个请求超过了总时限"),
+        }
+    }
+}
+
+impl core::error::Error for ConnError {}
+
+impl embedded_io_async::Error for ConnError {
+    fn kind(&self) -> ErrorKind {
+        match self {
+            ConnError::Tcp(_) => ErrorKind::ConnectionReset,
+            ConnError::总时限 => ErrorKind::TimedOut,
+        }
+    }
+}
+
+impl ErrorType for Conn<'_> {
+    type Error = ConnError;
+}
+
+impl Read for Conn<'_> {
+    async fn read(&mut self, buf: &mut [u8]) -> Result<usize, Self::Error> {
+        match with_deadline(self.截止, self.socket.read(buf)).await {
+            Ok(r) => r.map_err(ConnError::Tcp),
+            Err(_) => Err(ConnError::总时限),
+        }
+    }
+}
+
+impl Write for Conn<'_> {
+    async fn write(&mut self, buf: &[u8]) -> Result<usize, Self::Error> {
+        match with_deadline(self.截止, self.socket.write(buf)).await {
+            Ok(r) => r.map_err(ConnError::Tcp),
+            Err(_) => Err(ConnError::总时限),
+        }
+    }
+
+    async fn flush(&mut self) -> Result<(), Self::Error> {
+        match with_deadline(self.截止, self.socket.flush()).await {
+            Ok(r) => r.map_err(ConnError::Tcp),
+            Err(_) => Err(ConnError::总时限),
+        }
+    }
+}
 
 #[derive(Debug)]
 pub enum Error {
@@ -124,7 +202,7 @@ impl EmbassyNet {
         port: u16,
         建连接超时: Duration,
         试探: bool,
-    ) -> Result<TcpSocket<'_>, Error> {
+    ) -> Result<Conn<'_>, Error> {
         let addr = self.resolve(host).await?;
 
         // 拆开借用：stack 是 Copy 的，收发缓冲区各借一次
@@ -136,7 +214,12 @@ impl EmbassyNet {
         let 开始 = Instant::now();
         let 结果 = with_timeout(建连接超时, socket.connect(IpEndpoint::new(addr, port))).await;
         let 为什么 = match 结果 {
-            Ok(Ok(())) => return Ok(socket),
+            Ok(Ok(())) => {
+                return Ok(Conn {
+                    socket,
+                    截止: Instant::now() + 请求总时限,
+                });
+            }
             // 具体是哪一种失败，排查方向差很远
             Ok(Err(ConnectError::NoRoute)) => "没有路由（网关 ARP 问不到？）",
             Ok(Err(ConnectError::ConnectionReset)) => "对方 reset",
@@ -158,7 +241,7 @@ impl EmbassyNet {
 
 impl Net for EmbassyNet {
     type Error = Error;
-    type Conn<'a> = TcpSocket<'a>;
+    type Conn<'a> = Conn<'a>;
 
     async fn connect(&mut self, host: &str, port: u16) -> Result<Self::Conn<'_>, Self::Error> {
         // 本该连上的连接：超时给足，失败要吵

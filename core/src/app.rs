@@ -51,6 +51,19 @@ const SSDP_BUF: usize = 1500;
 /// 一轮扫描里最多记多少台候选设备。
 const MAX_CANDIDATES: usize = 8;
 
+/// 等单播搜索的应答时，最多看这么多个包就不等了。
+///
+/// **为什么必须有上限**：`ssdp_recv` 每收到一个包，等待窗口就重新开始计时；
+/// 而板子的 UDP socket 绑在 1900 端口上，收得到局域网里**所有**设备的 SSDP
+/// 通告。不设上限的话，只要家里有一台设备每两秒广播一次（智能音箱、新电视
+/// 都这样），这里就永远出不去 —— 板子既找不到电视也不更新节目表，而且不崩、
+/// 不复位、看不出任何异常。
+const 单播搜索最多看几个包: usize = 16;
+
+/// 组播扫描一轮最多看这么多个包。比单播宽得多：四种搜索目标 × 每台设备
+/// 回好几次，正常就会有几十个应答。理由同上。
+const 扫描每轮最多看几个包: usize = 64;
+
 /// 指定了 IP 但它不应答单播搜索时，依次试这几个地址。
 ///
 /// 都是各家 DLNA 设备实际用过的端口和路径。49152 排最前面是因为它是动态端口段
@@ -94,6 +107,14 @@ pub struct Config {
     pub scan_ms: u32,
     /// 没找到设备时隔多久重试。
     pub retry_ms: u32,
+    /// 一集最多等多久（毫秒，只累计**没在暂停**的时间）。0 表示不限。
+    ///
+    /// 防的是电视那边的 DLNA 应用卡死：状态一直报 `PLAYING`（或者一直卡在
+    /// `TRANSITIONING`），但画面根本不动。没有这个上限的话，板子会在这一集上
+    /// 永远等下去。三小时远超任何一集戏的长度，正常播放不会碰到。
+    ///
+    /// 暂停的时间不算：有人按了暂停去睡觉，第二天接着看，不该被当成卡死。
+    pub episode_max_ms: u32,
     /// 播放中多久查一次状态。
     ///
     /// 上位机项目最早是空转查询，一秒几十上百次，便宜盒子直接被问死。
@@ -149,6 +170,7 @@ impl Default for Config {
             search_rounds: 3,
             scan_ms: 2500,
             retry_ms: 3000,
+            episode_max_ms: 3 * 60 * 60 * 1000,
             poll_ms: 2000,
             first_pages: 5,
             sync_pages: 3,
@@ -258,9 +280,17 @@ where
 
         let mut buf = [0u8; SSDP_BUF];
         let mut location: Option<String<{ crate::ssdp::LOCATION_LEN }>> = None;
+        let mut 收到几个包 = 0usize;
         while location.is_none() {
             match self.net.ssdp_recv(&mut buf, self.cfg.scan_ms).await {
                 Ok(Some(n)) => {
+                    // 计数必须放在最前面：下面那几个 `continue`（不是 UTF-8、
+                    // 解析不出来）同样会让等待窗口重新计时
+                    收到几个包 += 1;
+                    if 收到几个包 > 单播搜索最多看几个包 {
+                        trace_warn!("等 {} 应答时收到太多无关的 SSDP 包，不等了", ip);
+                        break;
+                    }
                     let Ok(text) = core::str::from_utf8(&buf[..n]) else {
                         continue;
                     };
@@ -332,9 +362,15 @@ where
 
             // 收响应
             let mut buf = [0u8; SSDP_BUF];
+            let mut 收到几个包 = 0usize;
             loop {
                 match self.net.ssdp_recv(&mut buf, self.cfg.scan_ms).await {
                     Ok(Some(n)) => {
+                        收到几个包 += 1;
+                        if 收到几个包 > 扫描每轮最多看几个包 {
+                            trace_warn!("这一轮收到的 SSDP 包太多，就看到这儿");
+                            break;
+                        }
                         let Ok(text) = core::str::from_utf8(&buf[..n]) else {
                             continue;
                         };
@@ -711,6 +747,9 @@ where
         let mut 宽限 = 5u32;
         let mut 连续失败 = 0u32;
         let mut 真的播过 = false;
+        // 没有时钟，按轮询次数 × 间隔估算。每轮实际还要加上一次 SOAP 的耗时，
+        // 所以估出来的偏少 —— 对一个安全上限来说，偏少只是让它晚一点生效
+        let mut 没暂停的累计毫秒 = 0u32;
 
         loop {
             self.net.sleep_ms(self.cfg.poll_ms).await;
@@ -729,6 +768,19 @@ where
                         return Some(真的播过);
                     }
                     宽限 = 0;
+
+                    if state != TransportState::Paused {
+                        没暂停的累计毫秒 = 没暂停的累计毫秒.saturating_add(self.cfg.poll_ms);
+                        if self.cfg.episode_max_ms > 0
+                            && 没暂停的累计毫秒 >= self.cfg.episode_max_ms
+                        {
+                            trace_warn!(
+                                "这一集已经播了 {} 分钟还没完，电视多半卡住了，换下一集",
+                                没暂停的累计毫秒 / 60_000
+                            );
+                            return Some(真的播过);
+                        }
+                    }
                 }
                 Err(e) => {
                     连续失败 += 1;

@@ -98,6 +98,68 @@ pub fn get_transport_info(buf: &mut [u8], service_type: &str) -> Result<usize, E
     w.finish()
 }
 
+/// 拼 `GetPositionInfo`（问电视现在播到第几秒）。
+///
+/// 为什么要问电视而不是自己数：有人可能拿遥控器拖过进度条。我们存的进度
+/// 要跟着电视上真实的位置走，不然掉电重来之后会跳回一个没人看过的地方。
+pub fn get_position_info(buf: &mut [u8], service_type: &str) -> Result<usize, Error> {
+    let mut w = BufWriter::new(buf);
+    envelope_start(&mut w, service_type, "GetPositionInfo");
+    let _ = write!(w, "<InstanceID>0</InstanceID>");
+    envelope_end(&mut w, service_type, "GetPositionInfo");
+    w.finish()
+}
+
+/// 拼 `Seek`，跳到这一集的第几秒。开机接着上次的进度播时用。
+pub fn seek(buf: &mut [u8], service_type: &str, 秒: u32) -> Result<usize, Error> {
+    let mut w = BufWriter::new(buf);
+    envelope_start(&mut w, service_type, "Seek");
+    let _ = write!(w, "<InstanceID>0</InstanceID><Unit>REL_TIME</Unit><Target>");
+    write_hms(&mut w, 秒);
+    let _ = write!(w, "</Target>");
+    envelope_end(&mut w, service_type, "Seek");
+    w.finish()
+}
+
+/// 按 UPnP 的时间格式写：`H:MM:SS`（小时不补零，分秒补两位）。
+fn write_hms(w: &mut BufWriter<'_>, 秒: u32) {
+    let _ = write!(w, "{}:{:02}:{:02}", 秒 / 3600, (秒 % 3600) / 60, 秒 % 60);
+}
+
+/// 从 `GetPositionInfoResponse` 里读出已经播了多少秒。
+///
+/// 返回 `None` 的情况都是「这次问不出来」，调用方应该保留上一次的进度，
+/// **不要**当成 0 写进 flash：
+///
+/// * 设备还在缓冲，`RelTime` 回 `0:00:00`；
+/// * 有的设备干脆回 `NOT_IMPLEMENTED`；
+/// * 字段缺失或格式不认识。
+pub fn parse_position(xml: &str) -> Option<u32> {
+    let text = upnp::element_text(xml, "RelTime")?.trim();
+    let 秒 = parse_hms(text)?;
+    (秒 > 0).then_some(秒)
+}
+
+/// 认 `H:MM:SS`、`HH:MM:SS` 和 `MM:SS` 三种写法，带小数的秒也认。
+fn parse_hms(text: &str) -> Option<u32> {
+    let mut 份 = [0u32; 3];
+    let mut n = 0usize;
+    for part in text.split(':') {
+        if n == 3 {
+            return None;
+        }
+        // `0:00:12.000` 这种带小数的，整秒之前的部分就够了
+        let part = part.split('.').next()?.trim();
+        份[n] = part.parse().ok()?;
+        n += 1;
+    }
+    match n {
+        3 => Some(份[0] * 3600 + 份[1] * 60 + 份[2]),
+        2 => Some(份[0] * 60 + 份[1]),
+        _ => None,
+    }
+}
+
 /// HTTP 头里 `SOAPAction` 的值（不含外层引号，引号由 [`crate::http::post`] 加）。
 pub fn action_header(buf: &mut [u8], service_type: &str, action: &str) -> Result<usize, Error> {
     let mut w = BufWriter::new(buf);
@@ -202,6 +264,50 @@ pub fn parse_transport_state(xml: &str) -> Option<TransportState> {
 /// SOAP 出错时设备会回 500 + 一个 `UPnPError`，把错误码抠出来方便排查。
 pub fn parse_fault_code(xml: &str) -> Option<u16> {
     upnp::element_text(xml, "errorCode")?.trim().parse().ok()
+}
+
+#[cfg(test)]
+mod 时间格式 {
+    use super::*;
+
+    #[test]
+    fn 读得懂设备报回来的位置() {
+        let 包 = |t: &str| {
+            std::format!(
+                "<s:Envelope><s:Body><u:GetPositionInfoResponse>                 <Track>1</Track><TrackDuration>1:30:00</TrackDuration>                 <RelTime>{t}</RelTime><AbsTime>{t}</AbsTime>                 </u:GetPositionInfoResponse></s:Body></s:Envelope>"
+            )
+        };
+        assert_eq!(parse_position(&包("0:12:34")), Some(754));
+        assert_eq!(parse_position(&包("01:02:03")), Some(3723));
+        // 带小数的秒（有设备这么回）
+        assert_eq!(parse_position(&包("0:00:09.500")), Some(9));
+        // 只有分秒
+        assert_eq!(parse_position(&包("12:34")), Some(754));
+
+        // 下面这些都该返回 None —— 调用方会保留上一次的进度而不是写个 0 进去。
+        // 把「还在缓冲」当成 0 存下来，等于把看了半小时的进度抹掉
+        assert_eq!(
+            parse_position(&包("0:00:00")),
+            None,
+            "还在缓冲，不是真的在开头"
+        );
+        assert_eq!(parse_position(&包("NOT_IMPLEMENTED")), None);
+        assert_eq!(parse_position(&包("")), None);
+        assert_eq!(parse_position("<s:Envelope></s:Envelope>"), None);
+    }
+
+    #[test]
+    fn seek_的时间格式按_upnp_的来() {
+        let mut buf = [0u8; 1024];
+        let n = seek(&mut buf, "urn:x", 3723).unwrap();
+        let s = core::str::from_utf8(&buf[..n]).unwrap();
+        assert!(s.contains("<Unit>REL_TIME</Unit>"), "{s}");
+        assert!(s.contains("<Target>1:02:03</Target>"), "{s}");
+        // 小时为 0 也要写出来：REL_TIME 是 H:MM:SS，不是 MM:SS
+        let n = seek(&mut buf, "urn:x", 59).unwrap();
+        let s = core::str::from_utf8(&buf[..n]).unwrap();
+        assert!(s.contains("<Target>0:00:59</Target>"), "{s}");
+    }
 }
 
 #[cfg(test)]

@@ -35,7 +35,20 @@ esp-bootloader-esp-idf = { version = "0.5.0", features = ["esp32s3"] }
 # 投屏逻辑的本体。和电脑上的模拟器共用同一份代码 —— 见工作区根目录的 README。
 xi-cast-core = { path = "../core", features = ["log"] }
 # 0.17 才是配 esp-hal 1.1 的那一版（0.18 要 esp-sync 0.3 / esp-hal 1.2）
-esp-println  = { version = "0.17.0", features = ["esp32s3", "log-04"] }
+# 日志**钉死走 UART**（插在标 COM 的那个口上就能看到）。
+#
+# 默认的 `auto` 会在运行时看 USB 的 SOF 中断标志决定走 USB 还是 UART，
+# 而且一旦判定接过 USB 主机就再也不改。板子插在电脑原生 USB 口上、之后
+# 电脑休眠的话，每写一个字节都要空转五万次再丢掉。钉死就没有这种不确定。
+# `critical-section` 是默认特性里的，关掉默认特性之后要手动加回来，
+# 否则打印在 esp-rtos 下不安全。
+esp-println  = { version = "0.17.0", default-features = false, features = [
+    "esp32s3",
+    "log-04",
+    "uart",
+    "critical-section",
+    "colors",
+] }
 log          = "0.4"
 
 # flash 读写。0.9 才是配 esp-hal 1.1 的那一版（0.10 要 esp-hal 1.2）

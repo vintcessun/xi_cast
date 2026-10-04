@@ -410,3 +410,28 @@ fn bank_真的满了就丢最老的而不是从此写不进() {
     c.append_item(&造一条(9999, 99999, "新戏", 1)).unwrap();
     assert_eq!(c.summary().items, 之前 + 1);
 }
+
+#[test]
+fn 一部戏超过集数上限也不会崩() {
+    // 上限是 MAX_EPISODES（64）。以前满了是 `let _ = push(..)` 悄悄扔掉；
+    // 现在还是扔（固定容量，没得选），但会打警告。这里守的是「不崩、不乱」
+    let mut c = Catalog::open(MockFlash::new(分区)).unwrap();
+    for i in 0..70u32 {
+        c.append_item(&造一条(i, 1000 + i, "百集连续剧", 1))
+            .unwrap();
+    }
+    let series = c.pick_series(0).unwrap().expect("挑得出来");
+    assert_eq!(series.title.as_str(), "百集连续剧");
+    assert_eq!(
+        series.episodes.len(),
+        xi_cast_core::xmtv::MAX_EPISODES,
+        "超出的部分放不下，但放得下的那些必须都在"
+    );
+    // 放得下的那些照样按播出时间排好
+    assert!(
+        series
+            .episodes
+            .windows(2)
+            .all(|w| w[0].publish_time <= w[1].publish_time)
+    );
+}

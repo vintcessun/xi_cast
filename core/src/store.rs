@@ -51,6 +51,7 @@
 use embedded_storage::nor_flash::{NorFlash, ReadNorFlash};
 use heapless::{String, Vec};
 
+use crate::trace_warn;
 use crate::xmtv::{Date, Item, MAX_EPISODES, SLUG_LEN, TITLE_LEN, VIDEO_URL_LEN};
 
 /// bank 头的魔数，换格式时改这里。
@@ -397,6 +398,7 @@ where
 
         // 第二遍：把同名的都收上来
         let mut episodes: Vec<Episode, MAX_EPISODES> = Vec::new();
+        let mut 放不下 = 0u32;
         self.for_each(|record| {
             if let Visit::Item {
                 title: t,
@@ -409,15 +411,29 @@ where
                 // 同一条被写进去两次（比如更新时判重没拦住）只算一次
                 && !episodes.iter().any(|e| e.id == id)
             {
-                let _ = episodes.push(Episode {
+                let episode = Episode {
                     id,
                     publish_time,
                     date,
                     slug,
-                });
+                };
+                if episodes.push(episode).is_err() {
+                    放不下 += 1;
+                }
             }
             true
         })?;
+        if 放不下 > 0 {
+            // 以前这里是 `let _ = push(..)`，满了就悄悄扔掉。现在还是扔，
+            // 但要说出来：多出来的那几集永远播不到，不说的话没人会知道
+            trace_warn!(
+                "《{}》有 {} 集，超过上限 {}，多出来的 {} 集播不到",
+                title.as_str(),
+                MAX_EPISODES as u32 + 放不下,
+                MAX_EPISODES,
+                放不下
+            );
+        }
 
         // 按播出时间从早到晚：日志里的顺序是「先全量倒序、后面再追加新的」，
         // 本来就不是有序的，必须自己排

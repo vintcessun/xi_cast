@@ -111,6 +111,21 @@ pub trait Net {
         timeout_ms: u32,
     ) -> Result<Option<usize>, Self::Error>;
 
+    /// 用户有没有按过「换一部」那个键（板子上是 BOOT 键）。
+    ///
+    /// **一次性的**：读到 `true` 就该同时清掉，否则一次按键会连换好几部。
+    ///
+    /// 为什么不用 reset 键：ESP32-S3 的 reset（EN 引脚）和重新上电是同一条
+    /// 电路，ROM 报的复位原因都是 `POWERON`，固件分不出「有人按了 reset」和
+    /// 「停电又来电」。要是让 reset 表示换台，停电恢复就会换台 —— 和「接着
+    /// 上次的进度播」直接打架。BOOT 是普通 GPIO，运行中按一下读得到，
+    /// 而且不用重启就换，比 reset 还快。
+    ///
+    /// 默认永远 `false`：没有按键的平台（比如模拟器）不用实现。
+    fn skip_requested(&mut self) -> bool {
+        false
+    }
+
     /// 睡一会儿。
     async fn sleep_ms(&mut self, ms: u32);
 

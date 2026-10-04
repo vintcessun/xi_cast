@@ -223,6 +223,19 @@ async fn main(spawner: Spawner) -> ! {
             cfg.address, cfg.gateway, cfg.dns_servers
         );
     }
+    // 走到这儿说明开机路径是好的，之前的 panic 不算「连续」了。不清零的话，
+    // 相隔几个月的三次无关 panic 也会触发一分钟的退避
+    // SAFETY: 这时只有主任务在跑，panic 处理函数也不会同时执行
+    unsafe {
+        let p = &raw mut 连续_PANIC;
+        if *p > 0 {
+            info!(
+                "上次是 panic 之后复位的（连续 {} 次），现在一切正常，计数清零",
+                *p
+            );
+            *p = 0;
+        }
+    }
 
     // 开机自检：先解析一次上游的域名。
     //
@@ -414,8 +427,51 @@ async fn halt() -> ! {
 ///
 /// 模板用的是 `panic-rtt-target`，那个只往 RTT 写 —— 而这块板子的 RTT
 /// 读不出来，等于 panic 了也看不见。
+/// 连续 panic 了几次。
+///
+/// 放在 RTC 快速 RAM 里并标成 `persistent`：**上电时清零，软复位时保留**
+/// （esp-hal 文档原话：初次启动后清零，之后跳过初始化，以便跨
+/// `software_reset()` 传递信息）。所以它数的是「连续」的 panic ——
+/// 板子一旦正常拿到 IP 就会被清零（见 `main`）。
+#[esp_hal::ram(unstable(rtc_fast, persistent))]
+static mut 连续_PANIC: u32 = 0;
+
+/// 连续 panic 达到这么多次之后，复位前先等一会儿。
+const PANIC_退避门槛: u32 = 3;
+
+/// panic 之后**复位**，而不是停在原地。
+///
+/// 以前这里是 `loop {}`：任何一次 panic 都让板子永久挂住，直到有人拔电。
+/// 对一台没人盯着、要连续跑几十天的盒子，这是最糟的失败方式。
+///
+/// 但不能无条件立刻复位：如果 panic 发生在开机路径上（比如 flash 坏了），
+/// 就会一秒一次地重启，每次都去连 WiFi、读 flash、请求上游。所以连续第三次
+/// 起，先等一分钟再复位。等待必须用**阻塞**的 `Delay` —— 到这里异步执行器
+/// 已经没了，`Timer` 不会再被唤醒。esp-hal 启动时已经关掉了所有看门狗，
+/// 这一分钟不会被看门狗打断。
 #[panic_handler]
 fn panic(info: &core::panic::PanicInfo) -> ! {
-    esp_println::println!("\n!!!!!! panic: {} !!!!!!", info);
-    loop {}
+    esp_println::println!(
+        "
+!!!!!! panic: {} !!!!!!",
+        info
+    );
+
+    // SAFETY: panic 处理函数里只有这一个执行流在跑（单核、调度器已停），
+    // 不会有别人同时读写这个变量
+    let 次数 = unsafe {
+        let p = &raw mut 连续_PANIC;
+        *p = (*p).saturating_add(1);
+        *p
+    };
+    if 次数 >= PANIC_退避门槛 {
+        esp_println::println!(
+            "连续第 {} 次 panic，等 60 秒再复位，免得狂刷网络和 flash",
+            次数
+        );
+        esp_hal::delay::Delay::new().delay_millis(60_000);
+    } else {
+        esp_println::println!("第 {} 次 panic，马上复位", 次数);
+    }
+    esp_hal::system::software_reset()
 }

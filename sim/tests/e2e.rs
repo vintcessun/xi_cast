@@ -713,3 +713,149 @@ async fn xmtv_挂了也照样能投已经存下来的节目() {
     // 拿不到直链（分享页也连不上），主循环得继续转而不是卡住
     let _ = tokio::time::timeout(Duration::from_secs(2), app.run()).await;
 }
+
+// ============================================================== 不会永远等下去
+//
+// 下面几条守的都是同一类 bug：某个等待没有上界。它们的共同点是**不崩、
+// 不复位、日志里也看不出异常**，板子就是静悄悄地不干活了 —— 对一台没人
+// 盯着、要连续跑几十天的盒子来说，这是最糟糕的失败方式。
+
+/// 往指定地址不停地灌无关的 SSDP 通告，模拟家里有个话多的设备。
+///
+/// 通告里没有 LOCATION，解析不出设备地址，所以对搜索结果没有任何贡献——
+/// 它唯一的作用就是让等待窗口一次次重新计时。
+fn 开一个话痨(目标: std::net::SocketAddr) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let s = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let 通告 = b"NOTIFY * HTTP/1.1\r\nHOST: 239.255.255.250:1900\r\n\
+NT: urn:schemas-upnp-org:device:Speaker:1\r\nNTS: ssdp:alive\r\n\r\n";
+        loop {
+            let _ = s.send_to(通告, 目标).await;
+            // 比 scan_ms（下面配的 300 毫秒）短得多：每次都赶在窗口到期前把它重置
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+    })
+}
+
+#[tokio::test]
+async fn 局域网很吵时单播搜索也会放弃等待() {
+    let net = SimNet::pointing_at("127.0.0.1:9".parse().unwrap(), 3)
+        .await
+        .unwrap();
+    let 话痨 = 开一个话痨(net.ssdp_local_addr());
+
+    let cfg = Config {
+        // 指定的 IP 上什么都没有，单播搜索注定等不到应答
+        fixed_ip: Some("127.0.0.2"),
+        scan_ms: 300,
+        ..快节奏配置()
+    };
+    let catalog = Catalog::open(MockFlash::new(分区)).unwrap();
+    let mut app = App::new(net, catalog, cfg);
+
+    // 没有上限的话这里永远不返回：每 40 毫秒一个包，300 毫秒的窗口永远到不了期
+    let 结果 = tokio::time::timeout(Duration::from_secs(30), app.find_renderer()).await;
+    话痨.abort();
+    assert!(
+        matches!(结果, Ok(None)),
+        "局域网里有设备一直在广播时，找电视这一步必须能结束（结果 {:?}）",
+        结果.map(|r| r.is_some())
+    );
+}
+
+#[tokio::test]
+async fn 局域网很吵时组播扫描也有尽头() {
+    // 搜索包要发给一个「活着但永远不回话」的 socket，而不是已关闭的端口。
+    // 发到已关闭的端口的话，Windows 会回 ICMP 端口不可达，下一次 recv 直接
+    // 报错、循环从出错那条路退出 —— 那测到的是这个巧合，不是上界。
+    // （变异测试抓到过：拔掉上界之后这条用例照样通过）
+    let 哑巴 = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let net = SimNet::pointing_at(哑巴.local_addr().unwrap(), 3)
+        .await
+        .unwrap();
+    let 话痨 = 开一个话痨(net.ssdp_local_addr());
+
+    let cfg = Config {
+        // 不指定 IP，走组播扫描那条路
+        scan_ms: 300,
+        ..快节奏配置()
+    };
+    let catalog = Catalog::open(MockFlash::new(分区)).unwrap();
+    let mut app = App::new(net, catalog, cfg);
+
+    let 结果 = tokio::time::timeout(Duration::from_secs(30), app.find_renderer()).await;
+    话痨.abort();
+    drop(哑巴);
+    assert!(matches!(结果, Ok(None)), "扫描一轮收到的包再多，也得有个头");
+}
+
+/// 一个「滴灌」服务器：接了请求之后先回一行状态，然后每 100 毫秒挤一个字节，
+/// 永远不把响应头发完。
+async fn 开一个滴灌服务() -> std::net::SocketAddr {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = l.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((mut s, _)) = l.accept().await {
+            tokio::spawn(async move {
+                let mut buf = [0u8; 2048];
+                let _ = s.read(&mut buf).await;
+                if s.write_all(b"HTTP/1.1 200 OK\r\nX-Slow: ").await.is_err() {
+                    return;
+                }
+                loop {
+                    if s.write_all(b"a").await.is_err() {
+                        return;
+                    }
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+            });
+        }
+    });
+    addr
+}
+
+#[tokio::test]
+async fn 对端一个字节一个字节地挤也拖不住一个请求() {
+    // 单次读写 300 毫秒超时，而对端每 100 毫秒就给一个字节 —— 单次超时
+    // 永远不会触发。能把它截住的只有「整个请求的总时限」
+    let 滴灌 = 开一个滴灌服务().await;
+    let mut net = SimNet::pointing_at("127.0.0.1:9".parse().unwrap(), 3)
+        .await
+        .unwrap()
+        .with_io_timeout(Duration::from_millis(300))
+        .with_total_timeout(Duration::from_secs(1));
+    net.redirect(xi_cast_core::xmtv::API_HOST, 滴灌);
+
+    let catalog = Catalog::open(MockFlash::new(分区)).unwrap();
+    let mut app = App::new(net, catalog, 快节奏配置());
+
+    let 开始 = std::time::Instant::now();
+    let 结果 = tokio::time::timeout(Duration::from_secs(10), app.sync_new()).await;
+    let 用了 = 开始.elapsed();
+    assert!(
+        matches!(结果, Ok(Err(_))),
+        "滴灌的响应必须被判失败，而不是一直等下去"
+    );
+    assert!(
+        用了 < Duration::from_secs(3),
+        "总时限是 1 秒，实际拖了 {用了:?}"
+    );
+}
+
+#[tokio::test]
+async fn 电视一直报在播也不会永远等这一集() {
+    // 电视那边的 DLNA 应用卡死：状态永远是 PLAYING，但这一集永远播不完
+    let mut t = 搭台(usize::MAX, MockFlash::new(分区)).await;
+    t.app.cfg.episode_max_ms = 300; // 快节奏配置里 poll_ms 是 30，大约十次就到
+    t.app.sync_new().await.unwrap();
+
+    let _ = tokio::time::timeout(Duration::from_secs(5), t.app.run()).await;
+
+    let uris = t.tv.state().uris.clone();
+    assert!(
+        uris.len() >= 2,
+        "卡在第一集不动了：只投出去 {} 集。没有时长上限的话会永远等下去",
+        uris.len()
+    );
+}

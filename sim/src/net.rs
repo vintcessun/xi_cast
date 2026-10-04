@@ -18,6 +18,15 @@ use xi_cast_core::ssdp;
 pub struct Conn {
     stream: TcpStream,
     timeout: Duration,
+    /// 整个请求的截止时刻（见 [`请求总时限`]）。
+    截止: tokio::time::Instant,
+}
+
+impl Conn {
+    /// 这一次读写最多等到什么时候：单次超时和总截止时刻取先到的那个。
+    fn 这次等到(&self) -> tokio::time::Instant {
+        (tokio::time::Instant::now() + self.timeout).min(self.截止)
+    }
 }
 
 impl ErrorType for Conn {
@@ -32,9 +41,18 @@ impl ErrorType for Conn {
 /// 「投了一集之后再也不动了」，而重连逻辑一次都不会被触发。
 const IO_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// 一个请求从建连接到收完，总共最多多久。
+///
+/// [`IO_TIMEOUT`] 只管「一次读写」：对端只要每 9 秒滴一个字节，单次超时
+/// 就永远不会触发，这个请求能被拖一辈子。所以还得有一个总时限。
+/// 30 秒对正常请求绰绰有余（一页节目约 20KB，分享页读到 6KB 就断开）。
+pub const 请求总时限: Duration = Duration::from_secs(30);
+
 impl Read for Conn {
     async fn read(&mut self, buf: &mut [u8]) -> Result<usize, Self::Error> {
-        match tokio::time::timeout(self.timeout, AsyncReadExt::read(&mut self.stream, buf)).await {
+        match tokio::time::timeout_at(self.这次等到(), AsyncReadExt::read(&mut self.stream, buf))
+            .await
+        {
             Ok(Ok(n)) => Ok(n),
             Ok(Err(_)) => Err(ErrorKind::Other),
             Err(_) => Err(ErrorKind::TimedOut),
@@ -44,7 +62,8 @@ impl Read for Conn {
 
 impl Write for Conn {
     async fn write(&mut self, buf: &[u8]) -> Result<usize, Self::Error> {
-        match tokio::time::timeout(self.timeout, AsyncWriteExt::write(&mut self.stream, buf)).await
+        match tokio::time::timeout_at(self.这次等到(), AsyncWriteExt::write(&mut self.stream, buf))
+            .await
         {
             Ok(Ok(n)) => Ok(n),
             Ok(Err(_)) => Err(ErrorKind::Other),
@@ -53,7 +72,8 @@ impl Write for Conn {
     }
 
     async fn flush(&mut self) -> Result<(), Self::Error> {
-        match tokio::time::timeout(self.timeout, AsyncWriteExt::flush(&mut self.stream)).await {
+        match tokio::time::timeout_at(self.这次等到(), AsyncWriteExt::flush(&mut self.stream)).await
+        {
             Ok(Ok(())) => Ok(()),
             Ok(Err(_)) => Err(ErrorKind::Other),
             Err(_) => Err(ErrorKind::TimedOut),
@@ -87,6 +107,8 @@ pub struct SimNet {
     overrides: Vec<(String, SocketAddr)>,
     /// 单次收发的超时，测试里可以调小
     io_timeout: Duration,
+    /// 一个请求的总时限，测试里可以调小
+    total_timeout: Duration,
     /// 分别数一数「本该连上」和「碰运气试探」各发生了多少次。
     ///
     /// 电脑上这两种连接行为一样（`connect_probe` 用默认实现），所以模拟器
@@ -110,6 +132,7 @@ impl SimNet {
             seed,
             overrides: Vec::new(),
             io_timeout: IO_TIMEOUT,
+            total_timeout: 请求总时限,
             正经连接次数: Default::default(),
             试探连接次数: Default::default(),
         })
@@ -124,6 +147,7 @@ impl SimNet {
             seed,
             overrides: Vec::new(),
             io_timeout: IO_TIMEOUT,
+            total_timeout: 请求总时限,
             正经连接次数: Default::default(),
             试探连接次数: Default::default(),
         })
@@ -138,6 +162,19 @@ impl SimNet {
     pub fn with_io_timeout(mut self, timeout: Duration) -> Self {
         self.io_timeout = timeout;
         self
+    }
+
+    /// 改一个请求的总时限（测试里用小值，免得一条用例跑三十秒）。
+    pub fn with_total_timeout(mut self, timeout: Duration) -> Self {
+        self.total_timeout = timeout;
+        self
+    }
+
+    /// 本机 SSDP socket 的地址。测试里往这儿灌无关的通告，模拟一个吵闹的局域网。
+    pub fn ssdp_local_addr(&self) -> SocketAddr {
+        self.ssdp
+            .local_addr()
+            .expect("刚绑定的 socket 一定有本地地址")
     }
 
     fn resolve(&self, host: &str, port: u16) -> Option<SocketAddr> {
@@ -167,6 +204,7 @@ impl SimNet {
         Ok(Conn {
             stream,
             timeout: self.io_timeout,
+            截止: tokio::time::Instant::now() + self.total_timeout,
         })
     }
 }
