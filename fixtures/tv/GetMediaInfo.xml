@@ -1,0 +1,13 @@
+<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/" s:encodingStyle="http://schemas.xmlsoap.org/soap/encoding/"><s:Body>
+<u:GetMediaInfoResponse xmlns:u="urn:schemas-upnp-org:service:AVTransport:1">
+<NrTracks>0</NrTracks>
+<MediaDuration>00:00:00</MediaDuration>
+<CurrentURI></CurrentURI>
+<CurrentURIMetaData>&lt;DIDL-Lite xmlns=&quot;urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/&quot; xmlns:dc=&quot;http://purl.org/dc/elements/1.1/&quot; xmlns:upnp=&quot;urn:schemas-upnp-org:metadata-1-0/upnp/&quot; xmlns:dlna=&quot;urn:schemas-dlna-org:metadata-1-0/&quot;&gt;&lt;item id=&quot;0&quot; parentID=&quot;-1&quot; restricted=&quot;1&quot;&gt;&lt;dc:title&gt;真假驸马&lt;/dc:title&gt;&lt;res protocolInfo=&quot;http-get:*:video/mp4:*&quot;&gt;https://vod1.kxm.xmtv.cn/video/2024/04/10/7e8aee0a80eef5518b3aa0bec1775833.mp4&lt;/res&gt;&lt;upnp:class&gt;object.item.videoItem.movie&lt;/upnp:class&gt;&lt;/item&gt;&lt;/DIDL-Lite&gt;</CurrentURIMetaData>
+<NextURI></NextURI>
+<NextURIMetaData></NextURIMetaData>
+<PlayMedium>NONE</PlayMedium>
+<RecordMedium>NOT_IMPLEMENTED</RecordMedium>
+<WriteStatus>NOT_IMPLEMENTED</WriteStatus>
+</u:GetMediaInfoResponse>
+</s:Body> </s:Envelope>

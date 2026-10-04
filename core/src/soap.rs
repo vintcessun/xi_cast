@@ -476,3 +476,31 @@ mod tests {
         assert_eq!(mime_of("http://h/a/b.html"), "video/mp4");
     }
 }
+
+/// 客厅那台真电视（乐播 HappyCast）原样的 SOAP 响应。
+///
+/// 这几份是从**电脑**上查的，当时电视正在放板子投过去的节目。乐播是按控制端
+/// 分开记状态的：电脑不是投屏的那一方，拿到的是一份空的默认状态 ——
+/// 暂停、位置 0、地址为空。板子自己查是正常的（上板实测：断开前存下的
+/// 334 秒，复位后原样跳回去了）。所以这几份测的是「报文格式解得对」，
+/// 以及**位置 0 不能被当成真实进度存下来**，不代表它对投屏方会这么答。
+#[cfg(test)]
+mod 真电视 {
+    use super::*;
+
+    const 状态: &str = include_str!("../../fixtures/tv/GetTransportInfo.xml");
+    const 位置: &str = include_str!("../../fixtures/tv/GetPositionInfo.xml");
+
+    #[test]
+    fn 读得出状态() {
+        assert_eq!(parse_transport_state(状态), Some(TransportState::Paused));
+    }
+
+    #[test]
+    fn 位置是_0_时不当成进度() {
+        // 存下 0 秒的话，下次来电会从头放，等于把真正的进度冲掉了
+        assert_eq!(parse_position(位置), None);
+        // 它报的是 00:00:00 而不是 NOT_IMPLEMENTED，不能误判成「不支持报位置」
+        assert!(!position_not_implemented(位置));
+    }
+}

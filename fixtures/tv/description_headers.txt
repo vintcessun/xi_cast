@@ -1,0 +1,11 @@
+HTTP/1.1 200 OK
+Content-Length: 2600
+Connection: keep-alive
+Content-Type: text/xml
+Date: Sun, 04 Oct 2026 14:42:57 GMT
+Keep-Alive: timeout=4
+Last-Modified: Sun, 04 Oct 2026 14:41:58 GMT
+Proxy-Connection: keep-alive
+Server: Linux/3.18.16_s5, UPnP/1.0, Portable SDK for UPnP devices/1.6.13
+X-User-Agent: redsonic
+

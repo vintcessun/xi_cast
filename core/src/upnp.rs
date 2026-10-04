@@ -320,3 +320,35 @@ mod tests {
         assert_eq!(count, 2);
     }
 }
+
+/// 用客厅那台真电视（乐播 HappyCast）的设备描述原样当输入。
+#[cfg(test)]
+mod 真电视 {
+    use super::*;
+
+    const 描述: &str = include_str!("../../fixtures/tv/description.xml");
+    const 地址: &str = "http://192.168.0.100:49152/description.xml";
+
+    #[test]
+    fn 认得出是渲染器_挑的是_avtransport() {
+        let r = parse(地址, 描述).unwrap();
+        assert_eq!(r.friendly_name, "客厅电视");
+        // 它的服务列表是 AVTransport、ConnectionManager、RenderingControl，
+        // 第一个恰好就是，但声明的版本得原样带上
+        assert_eq!(r.service_type, "urn:schemas-upnp-org:service:AVTransport:1");
+    }
+
+    #[test]
+    fn 开头没有斜杠的_control_url_拼在_urlbase_后面() {
+        // 它的 controlURL 是 `_urn:schemas-upnp-org:service:AVTransport_control`，
+        // 不带斜杠；URLBase 是 `http://192.168.0.100:49152`，也不带结尾斜杠
+        let r = parse(地址, 描述).unwrap();
+        assert_eq!(r.control.host, "192.168.0.100");
+        assert_eq!(r.control.port, 49152);
+        assert_eq!(
+            r.control.path,
+            "/_urn:schemas-upnp-org:service:AVTransport_control"
+        );
+        assert!(!r.control.tls);
+    }
+}
