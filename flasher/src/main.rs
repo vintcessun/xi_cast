@@ -287,7 +287,6 @@ fn is_update_done_line(clean: &str) -> bool {
         || clean.contains("节目表已经是最新的了")
         || clean.contains("历史节目补齐")
         || (clean.contains("新增 ") && clean.contains("条节目，现在一共"))
-        || clean.contains("投第 ")
 }
 
 fn open_monitor_port(port_name: &str) -> Result<Box<dyn serialport::SerialPort>, String> {
