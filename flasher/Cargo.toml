@@ -1,0 +1,9 @@
+[package]
+name = "xi-cast-flasher"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+
+[dependencies]
+espflash = { version = "4.7.0", default-features = false, features = ["serialport"] }
+serialport = "4.10.1"

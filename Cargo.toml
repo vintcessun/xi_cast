@@ -9,7 +9,7 @@
 #   cd firmware && cargo build   # 交叉编译到 ESP32-S3
 [workspace]
 members  = ["core", "sim"]
-exclude  = ["firmware"]
+exclude  = ["firmware", "flasher"]
 resolver = "3"
 
 [workspace.package]

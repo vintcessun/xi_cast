@@ -72,3 +72,67 @@ jobs:
         #   也就是下面这条默认的范围。
         run: cargo clippy --release -- -D warnings
         working-directory: firmware
+
+  # 把上面编好的 ESP32-S3 固件和分区表直接嵌进单文件烧录器，
+  # 分别产出 Windows / Linux / macOS 可执行文件。
+  # 下载到本地双击即可自动寻找设备并烧录，不需要 self-hosted runner。
+  flasher:
+    name: 打包单文件烧录器 (${{ matrix.label }})
+    needs: firmware
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            label: windows-x86_64
+            bin: xi-cast-flasher.exe
+            out: xi-cast-flasher-windows-x86_64.exe
+          - os: ubuntu-latest
+            label: linux-x86_64
+            bin: xi-cast-flasher
+            out: xi-cast-flasher-linux-x86_64
+          - os: macos-latest
+            label: macos-arm64
+            bin: xi-cast-flasher
+            out: xi-cast-flasher-macos-arm64
+    steps:
+      - uses: actions/checkout@v6
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: flasher
+      - name: 安装 Linux 串口依赖
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libudev-dev pkg-config
+      - name: 下载刚构建的固件产物
+        uses: actions/download-artifact@v4
+        with:
+          name: xi_cast-firmware
+          path: ${{ runner.temp }}/xi_cast-firmware
+      - name: 编译单文件烧录器
+        shell: bash
+        working-directory: flasher
+        env:
+          XI_CAST_ELF: ${{ runner.temp }}/xi_cast-firmware/target/xtensa-esp32s3-none-elf/release/xi_cast
+          XI_CAST_PARTITIONS: ${{ runner.temp }}/xi_cast-firmware/partitions.csv
+        run: |
+          set -euo pipefail
+          # 兼容 upload-artifact 是否保留顶层目录结构
+          ELF_PATH="$(find "${RUNNER_TEMP}/xi_cast-firmware" -type f -name 'xi_cast' | head -n 1)"
+          PART_PATH="$(find "${RUNNER_TEMP}/xi_cast-firmware" -type f -name 'partitions.csv' | head -n 1)"
+          if [ -z "${ELF_PATH}" ] || [ -z "${PART_PATH}" ]; then
+            echo "::error::下载的固件产物中缺少 xi_cast 或 partitions.csv"
+            find "${RUNNER_TEMP}/xi_cast-firmware" -type f
+            exit 1
+          fi
+          export XI_CAST_ELF="${ELF_PATH}"
+          export XI_CAST_PARTITIONS="${PART_PATH}"
+          cargo build --release
+          cp "target/release/${{ matrix.bin }}" "${RUNNER_TEMP}/${{ matrix.out }}"
+      - name: 上传单文件烧录器
+        uses: actions/upload-artifact@v4
+        with:
+          name: xi-cast-flasher-${{ matrix.label }}
+          if-no-files-found: error
+          path: ${{ runner.temp }}/${{ matrix.out }}
