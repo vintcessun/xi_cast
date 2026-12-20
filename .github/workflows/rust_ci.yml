@@ -43,6 +43,9 @@ jobs:
           default: true
           buildtargets: esp32s3
           ldproxy: false
+          # 锁定与本地一致的 1.97.0.0；latest (1.100.0.0 / LLVM 22) 在链接 __pre_init
+          # 时会报 dangerous relocation: l32r: literal placed after use
+          version: 1.97.0.0
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: firmware
