@@ -50,10 +50,17 @@ jobs:
         with:
           workspaces: firmware
       - name: 编译
-        # CI 上没有 wifi.toml（那个文件不进版本库），build.rs 会留空并打一条
-        # warning，编译照样能过
+        # WiFi / 电视参数从 GitHub Actions Secrets 注入（不进版本库）
         run: cargo build --release
         working-directory: firmware
+        env:
+          WIFI_SSID: ${{ secrets.WIFI_SSID }}
+          WIFI_PASSWORD: ${{ secrets.WIFI_PASSWORD }}
+          TV_IP: ${{ secrets.TV_IP }}
+          TV_URL: ${{ secrets.TV_URL }}
+          WIFI_BSSID: ${{ secrets.WIFI_BSSID }}
+          WIFI_CHANNEL: ${{ secrets.WIFI_CHANNEL }}
+          CHECKPOINT_SECS: ${{ secrets.CHECKPOINT_SECS }}
       - name: 上传固件产物
         uses: actions/upload-artifact@v4
         with:

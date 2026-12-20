@@ -1,9 +1,10 @@
 use std::{
     env, fs,
-    io::{self, Write},
+    io::{self, Read, Write},
     path::PathBuf,
     process::ExitCode,
-    time::Duration,
+    thread,
+    time::{Duration, Instant},
 };
 
 use espflash::{
@@ -19,6 +20,8 @@ const PARTITIONS_CSV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/partitio
 
 const DEFAULT_CONNECT_BAUD: u32 = 115_200;
 const FLASH_BAUD: u32 = 460_800;
+const MONITOR_BAUD: u32 = 115_200;
+const REOPEN_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// 常见 ESP32-S3 / USB 转串口芯片 Vendor ID
 const KNOWN_USB_VIDS: &[u16] = &[
@@ -256,7 +259,125 @@ fn connect_esp32s3(candidates: &[SerialPortInfo]) -> Result<(String, Flasher), S
     ))
 }
 
-fn run(explicit_port: Option<&str>) -> Result<(), String> {
+/// 去掉 esp-println 输出的 ANSI 颜色控制序列，避免匹配关键字被颜色码打断。
+fn strip_ansi(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut chars = input.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\x1b' && chars.peek() == Some(&'[') {
+            chars.next();
+            for next in chars.by_ref() {
+                if next.is_ascii_alphabetic() {
+                    break;
+                }
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+fn is_wifi_connected_line(clean: &str) -> bool {
+    clean.contains("拿到 IP:")
+}
+
+fn is_update_done_line(clean: &str) -> bool {
+    clean.contains("等电视的空当里补了")
+        || clean.contains("节目表已经是最新的了")
+        || clean.contains("历史节目补齐")
+        || (clean.contains("新增 ") && clean.contains("条节目，现在一共"))
+        || clean.contains("投第 ")
+}
+
+fn open_monitor_port(port_name: &str) -> Result<Box<dyn serialport::SerialPort>, String> {
+    let deadline = Instant::now() + REOPEN_TIMEOUT;
+    let mut last_err = String::new();
+    while Instant::now() < deadline {
+        match serialport::new(port_name, MONITOR_BAUD)
+            .timeout(Duration::from_millis(200))
+            .open()
+        {
+            Ok(port) => return Ok(port),
+            Err(e) => {
+                last_err = e.to_string();
+                thread::sleep(Duration::from_millis(250));
+            }
+        }
+    }
+    Err(format!("重新打开串口 {port_name} 监听日志失败: {last_err}"))
+}
+
+fn monitor_until_ready(port_name: &str) -> Result<(), String> {
+    println!();
+    println!("========================================");
+    println!("  开始显示设备日志（{port_name} @ {MONITOR_BAUD}）");
+    println!("  等待：1) 连接 WiFi 拿到 IP  2) 节目表更新成功");
+    println!("========================================");
+    println!();
+
+    let mut port = open_monitor_port(port_name)?;
+    let mut read_buf = [0u8; 1024];
+    let mut line_buf: Vec<u8> = Vec::with_capacity(512);
+    let mut wifi_ready = false;
+    let mut update_done = false;
+
+    loop {
+        match port.read(&mut read_buf) {
+            Ok(0) => continue,
+            Ok(n) => {
+                for &b in &read_buf[..n] {
+                    if b == b'\n' {
+                        let raw = String::from_utf8_lossy(&line_buf);
+                        let line = raw.trim_end_matches('\r');
+                        println!("{line}");
+                        let _ = io::stdout().flush();
+
+                        let clean = strip_ansi(line);
+                        if !wifi_ready && is_wifi_connected_line(&clean) {
+                            wifi_ready = true;
+                            if update_done {
+                                println!();
+                                println!("========================================");
+                                println!("✓ 已连接 WiFi 并完成更新，可以安全结束！");
+                                println!("========================================");
+                                return Ok(());
+                            }
+                            println!(">>> [状态] WiFi 已连接并拿到 IP，继续等待节目表更新成功...");
+                            let _ = io::stdout().flush();
+                        }
+                        if is_update_done_line(&clean) {
+                            update_done = true;
+                            if wifi_ready {
+                                println!();
+                                println!("========================================");
+                                println!("✓ 已连接 WiFi 并完成更新，可以安全结束！");
+                                println!("========================================");
+                                return Ok(());
+                            }
+                            println!(">>> [状态] 检测到更新完成日志，仍在等待确认 WiFi 已拿到 IP...");
+                            let _ = io::stdout().flush();
+                        }
+
+                        line_buf.clear();
+                    } else {
+                        line_buf.push(b);
+                    }
+                }
+            }
+            Err(ref e) if e.kind() == io::ErrorKind::TimedOut => {
+                continue;
+            }
+            Err(e) => {
+                println!("\n[提示] 串口读取中断 ({e})，尝试重新连接 {port_name}...");
+                let _ = io::stdout().flush();
+                port = open_monitor_port(port_name)?;
+            }
+        }
+    }
+}
+
+fn run(explicit_port: Option<&str>, monitor: bool) -> Result<(), String> {
     println!("========================================");
     println!("  xi_cast 自动烧录工具 (ESP32-S3)");
     println!("  内置固件大小: {} 字节", FIRMWARE_ELF.len());
@@ -316,6 +437,13 @@ fn run(explicit_port: Option<&str>) -> Result<(), String> {
 
     println!();
     println!("✓ 烧录成功！ESP32-S3 已自动硬复位启动。");
+
+    // 释放烧录连接，重新打开串口监听启动日志
+    drop(flasher);
+
+    if monitor {
+        monitor_until_ready(&port_name)?;
+    }
     Ok(())
 }
 
@@ -330,6 +458,7 @@ fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
     let mut explicit_port: Option<String> = None;
     let mut no_pause = false;
+    let mut monitor = true;
 
     let mut i = 0;
     while i < args.len() {
@@ -342,9 +471,15 @@ fn main() -> ExitCode {
                 no_pause = true;
                 i += 1;
             }
+            "--no-monitor" => {
+                monitor = false;
+                i += 1;
+            }
             "--help" | "-h" => {
-                println!("用法: xi-cast-flasher [--port <串口>] [--no-pause]");
-                println!("不带参数直接运行（双击）会自动寻找 ESP32-S3 并烧录。");
+                println!("用法: xi-cast-flasher [--port <串口>] [--no-monitor] [--no-pause]");
+                println!(
+                    "不带参数直接运行（双击）会自动寻找 ESP32-S3、烧录并显示日志，直到连接 WiFi 且更新成功后结束。"
+                );
                 return ExitCode::SUCCESS;
             }
             other => {
@@ -354,7 +489,7 @@ fn main() -> ExitCode {
         }
     }
 
-    let result = run(explicit_port.as_deref());
+    let result = run(explicit_port.as_deref(), monitor);
     let code = match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
