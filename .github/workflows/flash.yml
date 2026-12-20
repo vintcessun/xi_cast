@@ -1,0 +1,417 @@
+name: Flash Firmware
+
+on:
+  workflow_dispatch:
+    inputs:
+      run_id:
+        description: "Continuous Integration 的 run ID（留空则自动取 main 分支最近一次成功的构建）"
+        required: false
+        type: string
+        default: ""
+      artifact_name:
+        description: "要下载的 Artifact 名称"
+        required: false
+        type: string
+        default: "xi_cast-firmware"
+      port:
+        description: "手动指定串口（如 COM3、/dev/ttyACM0、/dev/cu.usbmodem*；留空则自动寻找）"
+        required: false
+        type: string
+        default: ""
+      chip:
+        description: "目标芯片型号"
+        required: false
+        type: string
+        default: "esp32s3"
+      runner_os:
+        description: "目标自托管 Runner 系统"
+        required: false
+        type: choice
+        default: "any"
+        options:
+          - any
+          - Linux
+          - macOS
+          - Windows
+      dry_run:
+        description: "仅演练：下载产物并自动识别设备，不执行实际烧录"
+        required: false
+        type: boolean
+        default: false
+  # 如需每次 CI 成功后自动烧录，取消下方注释：
+  # workflow_run:
+  #   workflows: ["Continuous Integration"]
+  #   types: [completed]
+  #   branches: [main]
+
+permissions:
+  contents: read
+  actions: read
+
+env:
+  ESPFLASH_VERSION: "v4.7.0"
+  ESPFLASH_SKIP_UPDATE_CHECK: "1"
+
+jobs:
+  flash:
+    name: 下载固件并自动烧录
+    if: ${{ github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success' }}
+    runs-on: ${{ inputs.runner_os == 'Linux' && fromJSON('["self-hosted", "Linux"]') || inputs.runner_os == 'macOS' && fromJSON('["self-hosted", "macOS"]') || inputs.runner_os == 'Windows' && fromJSON('["self-hosted", "Windows"]') || fromJSON('["self-hosted"]') }}
+    timeout-minutes: 15
+    steps:
+      - name: 准备 espflash（Linux / macOS）
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          if command -v espflash >/dev/null 2>&1; then
+            echo "已找到现有 espflash: $(espflash --version)"
+            exit 0
+          fi
+
+          OS="$(uname -s)"
+          ARCH="$(uname -m)"
+          case "${OS}-${ARCH}" in
+            Linux-x86_64)   TARGET="x86_64-unknown-linux-gnu" ;;
+            Linux-aarch64)  TARGET="aarch64-unknown-linux-gnu" ;;
+            Linux-armv7l)   TARGET="armv7-unknown-linux-gnueabihf" ;;
+            Darwin-x86_64)  TARGET="x86_64-apple-darwin" ;;
+            Darwin-arm64)   TARGET="aarch64-apple-darwin" ;;
+            *)
+              echo "::error::暂不支持的平台组合: ${OS}-${ARCH}"
+              exit 1
+              ;;
+          esac
+
+          BIN_DIR="${RUNNER_TEMP}/espflash-bin"
+          ZIP_PATH="${RUNNER_TEMP}/espflash.zip"
+          URL="https://github.com/esp-rs/espflash/releases/download/${ESPFLASH_VERSION}/espflash-${TARGET}.zip"
+          mkdir -p "${BIN_DIR}"
+          echo "正在下载 espflash: ${URL}"
+          curl -fsSL "${URL}" -o "${ZIP_PATH}"
+
+          if command -v unzip >/dev/null 2>&1; then
+            unzip -qo "${ZIP_PATH}" -d "${BIN_DIR}"
+          else
+            python3 -m zipfile -e "${ZIP_PATH}" "${BIN_DIR}"
+          fi
+          chmod +x "${BIN_DIR}/espflash"
+          echo "${BIN_DIR}" >> "${GITHUB_PATH}"
+          "${BIN_DIR}/espflash" --version
+
+      - name: 准备 espflash（Windows）
+        if: runner.os == 'Windows'
+        shell: powershell
+        run: |
+          $ErrorActionPreference = "Stop"
+          if (Get-Command espflash -ErrorAction SilentlyContinue) {
+            Write-Host "已找到现有 espflash: $(espflash --version)"
+            exit 0
+          }
+
+          $BinDir = Join-Path $env:RUNNER_TEMP "espflash-bin"
+          $ZipPath = Join-Path $env:RUNNER_TEMP "espflash.zip"
+          $Url = "https://github.com/esp-rs/espflash/releases/download/$($env:ESPFLASH_VERSION)/espflash-x86_64-pc-windows-msvc.zip"
+          New-Item -ItemType Directory -Force -Path $BinDir | Out-Null
+          Write-Host "正在下载 espflash: $Url"
+          Invoke-WebRequest -Uri $Url -OutFile $ZipPath -UseBasicParsing
+          Expand-Archive -Path $ZipPath -DestinationPath $BinDir -Force
+          Add-Content -Path $env:GITHUB_PATH -Value $BinDir
+          & (Join-Path $BinDir "espflash.exe") --version
+
+      - name: 下载固件产物（Linux / macOS）
+        if: runner.os != 'Windows'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_RUN_ID: ${{ inputs.run_id }}
+          ARTIFACT_NAME: ${{ inputs.artifact_name || 'xi_cast-firmware' }}
+          EVENT_RUN_ID: ${{ github.event.workflow_run.id }}
+        run: |
+          set -euo pipefail
+          if ! command -v gh >/dev/null 2>&1; then
+            echo "::error::未找到 GitHub CLI (gh)，请在自托管 Runner 上安装 gh。"
+            exit 1
+          fi
+
+          RUN_ID="${INPUT_RUN_ID}"
+          if [ -z "${RUN_ID}" ] && [ -n "${EVENT_RUN_ID}" ]; then
+            RUN_ID="${EVENT_RUN_ID}"
+          fi
+          if [ -z "${RUN_ID}" ]; then
+            RUN_ID="$(gh run list \
+              --repo "${GITHUB_REPOSITORY}" \
+              --workflow rust_ci.yml \
+              --branch main \
+              --status success \
+              --limit 1 \
+              --json databaseId \
+              --jq '.[0].databaseId')"
+          fi
+          if [ -z "${RUN_ID}" ] || [ "${RUN_ID}" = "null" ]; then
+            echo "::error::未找到成功的 Continuous Integration 构建记录，请先确认 CI 已运行并上传产物 ${ARTIFACT_NAME}。"
+            exit 1
+          fi
+
+          DEST_DIR="${RUNNER_TEMP}/xi_cast-artifact"
+          rm -rf "${DEST_DIR}"
+          mkdir -p "${DEST_DIR}"
+          echo "从 run ${RUN_ID} 下载 artifact '${ARTIFACT_NAME}'..."
+          gh run download "${RUN_ID}" \
+            --repo "${GITHUB_REPOSITORY}" \
+            --name "${ARTIFACT_NAME}" \
+            --dir "${DEST_DIR}"
+
+          echo "产物内容："
+          find "${DEST_DIR}" -type f | sort
+          echo "ARTIFACT_DIR=${DEST_DIR}" >> "${GITHUB_ENV}"
+
+      - name: 下载固件产物（Windows）
+        if: runner.os == 'Windows'
+        shell: powershell
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_RUN_ID: ${{ inputs.run_id }}
+          ARTIFACT_NAME: ${{ inputs.artifact_name || 'xi_cast-firmware' }}
+          EVENT_RUN_ID: ${{ github.event.workflow_run.id }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          if (-not (Get-Command gh -ErrorAction SilentlyContinue)) {
+            Write-Host "::error::未找到 GitHub CLI (gh)，请在自托管 Runner 上安装 gh。"
+            exit 1
+          }
+
+          $RunId = $env:INPUT_RUN_ID
+          if ([string]::IsNullOrWhiteSpace($RunId) -and -not [string]::IsNullOrWhiteSpace($env:EVENT_RUN_ID)) {
+            $RunId = $env:EVENT_RUN_ID
+          }
+          if ([string]::IsNullOrWhiteSpace($RunId)) {
+            $QueriedRunId = gh run list `
+              --repo $env:GITHUB_REPOSITORY `
+              --workflow rust_ci.yml `
+              --branch main `
+              --status success `
+              --limit 1 `
+              --json databaseId `
+              --jq '.[0].databaseId'
+            if ($QueriedRunId) {
+              $RunId = ("$QueriedRunId").Trim()
+            }
+          }
+          if ([string]::IsNullOrWhiteSpace($RunId) -or $RunId -eq "null") {
+            Write-Host "::error::未找到成功的 Continuous Integration 构建记录，请先确认 CI 已运行并上传产物 $($env:ARTIFACT_NAME)。"
+            exit 1
+          }
+
+          $DestDir = Join-Path $env:RUNNER_TEMP "xi_cast-artifact"
+          if (Test-Path $DestDir) {
+            Remove-Item -Recurse -Force $DestDir
+          }
+          New-Item -ItemType Directory -Force -Path $DestDir | Out-Null
+          Write-Host "从 run $RunId 下载 artifact '$($env:ARTIFACT_NAME)'..."
+          gh run download $RunId `
+            --repo $env:GITHUB_REPOSITORY `
+            --name $env:ARTIFACT_NAME `
+            --dir $DestDir
+
+          Write-Host "产物内容："
+          Get-ChildItem -Path $DestDir -Recurse -File | ForEach-Object { Write-Host $_.FullName }
+          Add-Content -Path $env:GITHUB_ENV -Value "ARTIFACT_DIR=$DestDir"
+
+      - name: 自动寻找设备并烧录（Linux / macOS）
+        if: runner.os != 'Windows'
+        shell: bash
+        env:
+          INPUT_PORT: ${{ inputs.port }}
+          TARGET_CHIP: ${{ inputs.chip || 'esp32s3' }}
+          DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          set -euo pipefail
+
+          BIN_PATH="$(find "${ARTIFACT_DIR}" -type f -name 'xi_cast' | head -n 1 || true)"
+          PART_PATH="$(find "${ARTIFACT_DIR}" -type f -name 'partitions.csv' | head -n 1 || true)"
+          if [ -z "${BIN_PATH}" ]; then
+            echo "::error::在 ${ARTIFACT_DIR} 中未找到 xi_cast 二进制文件。"
+            exit 1
+          fi
+          chmod +x "${BIN_PATH}" || true
+
+          PORT="${INPUT_PORT}"
+          if [ -z "${PORT}" ]; then
+            echo "正在自动扫描已连接的嵌入式开发板..."
+            PORTS_OUTPUT="$(espflash list-ports --name-only --skip-update-check 2>/dev/null || true)"
+            CANDIDATES=""
+            for p in ${PORTS_OUTPUT}; do
+              if [ -n "${p}" ]; then
+                CANDIDATES="${CANDIDATES} ${p}"
+              fi
+            done
+
+            if [ -z "${CANDIDATES}" ]; then
+              echo "espflash 未直接识别到开发板，尝试扫描常见 USB 串口设备..."
+              for pattern in /dev/ttyACM* /dev/ttyUSB* /dev/cu.usbmodem* /dev/cu.usbserial* /dev/cu.wchusbserial*; do
+                for p in ${pattern}; do
+                  if [ -e "${p}" ]; then
+                    CANDIDATES="${CANDIDATES} ${p}"
+                  fi
+                done
+              done
+            fi
+
+            COUNT=0
+            FIRST=""
+            for p in ${CANDIDATES}; do
+              COUNT=$((COUNT + 1))
+              if [ -z "${FIRST}" ]; then
+                FIRST="${p}"
+              fi
+            done
+
+            if [ "${COUNT}" -eq 0 ]; then
+              echo "当前系统可见的全部串口："
+              espflash list-ports --list-all-ports --skip-update-check || true
+              echo "::error::未找到任何可用的嵌入式串口设备。请检查 USB 连接、数据线及串口权限（Linux 需加入 dialout/uucp 组）。"
+              exit 1
+            elif [ "${COUNT}" -eq 1 ]; then
+              PORT="${FIRST}"
+              echo "自动选中唯一设备: ${PORT}"
+            else
+              echo "发现多个候选串口:${CANDIDATES}，逐个探测 ${TARGET_CHIP}..."
+              MATCHED=""
+              for p in ${CANDIDATES}; do
+                echo "  探测 ${p} ..."
+                if espflash board-info --port "${p}" --chip "${TARGET_CHIP}" --non-interactive --skip-update-check >/dev/null 2>&1; then
+                  echo "  -> ${p} 匹配 ${TARGET_CHIP}"
+                  MATCHED="${MATCHED} ${p}"
+                fi
+              done
+
+              MATCH_COUNT=0
+              MATCH_FIRST=""
+              for p in ${MATCHED}; do
+                MATCH_COUNT=$((MATCH_COUNT + 1))
+                if [ -z "${MATCH_FIRST}" ]; then
+                  MATCH_FIRST="${p}"
+                fi
+              done
+
+              if [ "${MATCH_COUNT}" -eq 1 ]; then
+                PORT="${MATCH_FIRST}"
+                echo "探测到唯一目标设备: ${PORT}"
+              else
+                echo "::error::发现多个串口且无法唯一确定 ${TARGET_CHIP}（候选:${CANDIDATES}，匹配:${MATCHED:-无}）。请手动传入 port 参数。"
+                exit 1
+              fi
+            fi
+          else
+            echo "使用手动指定的串口: ${PORT}"
+          fi
+
+          FLASH_ARGS=(flash --non-interactive --skip-update-check --chip "${TARGET_CHIP}" --port "${PORT}" --after hard-reset)
+          if [ -n "${PART_PATH}" ]; then
+            FLASH_ARGS+=(--partition-table "${PART_PATH}")
+          fi
+          FLASH_ARGS+=("${BIN_PATH}")
+
+          echo "目标命令: espflash ${FLASH_ARGS[*]}"
+          if [ "${DRY_RUN}" = "true" ]; then
+            echo "dry_run=true，跳过实际烧录。"
+            exit 0
+          fi
+
+          espflash "${FLASH_ARGS[@]}"
+
+      - name: 自动寻找设备并烧录（Windows）
+        if: runner.os == 'Windows'
+        shell: powershell
+        env:
+          INPUT_PORT: ${{ inputs.port }}
+          TARGET_CHIP: ${{ inputs.chip || 'esp32s3' }}
+          DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          $BinFile = Get-ChildItem -Path $env:ARTIFACT_DIR -Recurse -File -Filter "xi_cast" | Select-Object -First 1
+          $PartFile = Get-ChildItem -Path $env:ARTIFACT_DIR -Recurse -File -Filter "partitions.csv" | Select-Object -First 1
+          if (-not $BinFile) {
+            Write-Host "::error::在 $($env:ARTIFACT_DIR) 中未找到 xi_cast 二进制文件。"
+            exit 1
+          }
+
+          $Port = $env:INPUT_PORT
+          if ([string]::IsNullOrWhiteSpace($Port)) {
+            Write-Host "正在自动扫描已连接的嵌入式开发板..."
+            $Candidates = @()
+            $ErrorActionPreference = "Continue"
+            $Detected = & espflash list-ports --name-only --skip-update-check 2>$null
+            $ErrorActionPreference = "Stop"
+            if ($Detected) {
+              $Candidates = @($Detected | ForEach-Object { $_.Trim() } | Where-Object { $_ -ne "" })
+            }
+
+            if ($Candidates.Count -eq 0) {
+              Write-Host "espflash 未直接识别到开发板，尝试通过 WMI/CIM 扫描串口..."
+              $WmiPorts = Get-CimInstance Win32_SerialPort -ErrorAction SilentlyContinue
+              if ($WmiPorts) {
+                $Candidates = @($WmiPorts | ForEach-Object { $_.DeviceID } | Where-Object { $_ -ne "" })
+              }
+            }
+
+            if ($Candidates.Count -eq 0) {
+              Write-Host "当前系统可见的全部串口："
+              & espflash list-ports --list-all-ports --skip-update-check
+              Write-Host "::error::未找到任何可用的嵌入式串口设备。请检查 USB 连接、数据线及驱动（USB JTAG/serial debug unit 或 CH340）。"
+              exit 1
+            } elseif ($Candidates.Count -eq 1) {
+              $Port = $Candidates[0]
+              Write-Host "自动选中唯一设备: $Port"
+            } else {
+              Write-Host "发现多个候选串口: $($Candidates -join ', ')，逐个探测 $($env:TARGET_CHIP)..."
+              $Matched = @()
+              foreach ($Candidate in $Candidates) {
+                Write-Host "  探测 $Candidate ..."
+                $ErrorActionPreference = "Continue"
+                & espflash board-info --port $Candidate --chip $env:TARGET_CHIP --non-interactive --skip-update-check *> $null
+                $ProbeExit = $LASTEXITCODE
+                $ErrorActionPreference = "Stop"
+                if ($ProbeExit -eq 0) {
+                  Write-Host "  -> $Candidate 匹配 $($env:TARGET_CHIP)"
+                  $Matched += $Candidate
+                }
+              }
+
+              if ($Matched.Count -eq 1) {
+                $Port = $Matched[0]
+                Write-Host "探测到唯一目标设备: $Port"
+              } else {
+                Write-Host "::error::发现多个串口且无法唯一确定 $($env:TARGET_CHIP)（候选: $($Candidates -join ', ')，匹配: $($Matched -join ', ')）。请手动传入 port 参数。"
+                exit 1
+              }
+            }
+          } else {
+            Write-Host "使用手动指定的串口: $Port"
+          }
+
+          $FlashArgs = @(
+            "flash",
+            "--non-interactive",
+            "--skip-update-check",
+            "--chip", $env:TARGET_CHIP,
+            "--port", $Port,
+            "--after", "hard-reset"
+          )
+          if ($PartFile) {
+            $FlashArgs += @("--partition-table", $PartFile.FullName)
+          }
+          $FlashArgs += $BinFile.FullName
+
+          Write-Host "目标命令: espflash $($FlashArgs -join ' ')"
+          if ($env:DRY_RUN -eq "true") {
+            Write-Host "dry_run=true，跳过实际烧录。"
+            exit 0
+          }
+
+          & espflash @FlashArgs
+          if ($LASTEXITCODE -ne 0) {
+            exit $LASTEXITCODE
+          }

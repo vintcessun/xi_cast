@@ -51,6 +51,14 @@ jobs:
         # warning，编译照样能过
         run: cargo build --release
         working-directory: firmware
+      - name: 上传固件产物
+        uses: actions/upload-artifact@v4
+        with:
+          name: xi_cast-firmware
+          if-no-files-found: error
+          path: |
+            firmware/target/xtensa-esp32s3-none-elf/release/xi_cast
+            firmware/partitions.csv
       - name: clippy
         # 这里既不加 --all-features 也不加 --all-targets：
         # * --all-features：esp-radio 有几个互斥的特性（esp-now / sniffer 之类），
